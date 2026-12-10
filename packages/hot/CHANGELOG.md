@@ -1,8 +1,19 @@
 # Change Log
 
+## 10.1.1
+
+### Fixes in 10.1.1
+
+* **Logging:** A reload no longer clears the listeners of the old server's logger, which an app often shares, as the root logger: clearing one that is not the root cleared the root's, so the new server's logs and errors were no longer printed
+* **`reload()`:** Called without `hot`, it reloads the VM's sources when the reloader does (`hotReload`, with the VM service), where it only made the server again, of the code already loaded
+* **Hot reload errors:** A hot reload that fails, as of a compile error, keeps the last good server, where the server was made again of the old code, running its startup and shutdown hooks
+* **Reloads:** A reload returns once the new server serves, and the old one is closed after, so that a request it is answering, as a long poll, no longer holds back the next reload, or `close()` beyond its grace period
+* **Paths:** An absolute `Glob` watches its directory and matches the files it names, where it watched the working directory and matched none; one of no directory that exists is warned of. A `Uri` path of neither a file nor a package is refused by the constructor, and one of a package that cannot be found is warned of, where `startServer` threw
+* **`close()`:** Called while `startServer` runs, it closes what that made once it is done, and `startServer` throws a `StateError`, where the server was left serving; a `startServer` that fails closes what it made too. Requests handed to `handleRequest` once closed are answered with `503` at once, where they waited for `timeout` and got a `502`. `startServer` after `close()` says that it was closed, not started
+
 ## 10.1.0
 
-### Changes in 10.1.0
+### New in 10.1.0
 
 * **SDK:** Requires Dart 3.14 or later, where it required 3.13
 

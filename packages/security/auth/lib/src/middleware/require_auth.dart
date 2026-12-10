@@ -49,8 +49,11 @@ RequestHandler requireAuthentication<User>() {
     try {
       if (await _hasUser<User>(req)) return true;
     } on AngelHttpException catch (e) {
+      // Only a 401, of a JWT that is not valid, is no user: another error,
+      // as a 503 of a deserializer whose database is down, is thrown.
+      if (e.statusCode != 401) rethrow;
       if (!throwError) return false;
-      if (e.statusCode == 401) challenge(res);
+      challenge(res);
       rethrow;
     }
     if (!throwError) return false;

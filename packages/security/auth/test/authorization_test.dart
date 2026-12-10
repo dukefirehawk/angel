@@ -104,6 +104,8 @@ class NullService extends Service<String, Map<String, dynamic>?> {
 
 Post setOwner(Post post, Object id) => Post(post.id, '$id');
 
+Type typeOf<T>() => T;
+
 /// A user type that knows no roles, for `authoritiesOf`.
 class Plain {
   final String id;
@@ -494,6 +496,46 @@ void main() {
       ..registerSingleton<AuthToken>(AuthToken(userId: 'bob'))
       ..registerSingleton<User>(users['bob']!);
     expect(await roles(), {'editor'});
+  });
+
+  test('userType is the User type argument', () {
+    expect(
+      AngelAuth<Map<String, String>?>(
+        jwtKey: 'key',
+        serializer: (u) => '',
+        deserializer: (id) => null,
+      ).userType,
+      typeOf<Map<String, String>?>(),
+    );
+    expect(Site().auth.userType, User);
+  });
+
+  test('requireAuthentication of throwError: false throws an error that is '
+      'not a 401', () async {
+    var app = Angel();
+    var http = AngelHttp(app);
+    var auth = AngelAuth<User>(
+      jwtKey: 'key',
+      serializer: (user) => user.id,
+      // A database that is down.
+      deserializer: (id) => throw AngelHttpException(statusCode: 503),
+      enforceIp: false,
+    );
+    await app.configure(auth.configureServer);
+    // Called as a function, of `throwError: false`.
+    Function check = requireAuthentication<User>();
+    app.get('/optional', (req, res) async {
+      return {'ok': await check(req, res, throwError: false)};
+    });
+    var rq = MockHttpRequest('GET', Uri.parse('/optional'));
+    rq.headers.add(
+      'authorization',
+      'Bearer ${AuthToken(userId: 'bob').serialize(auth.hmac)}',
+    );
+    await rq.close();
+    await http.handleRequest(rq);
+    await rq.response.drain<void>();
+    expect(rq.response.statusCode, 503);
   });
 
   group('one AngelAuth per app', () {

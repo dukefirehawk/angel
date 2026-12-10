@@ -1,5 +1,5 @@
 name: angel3_hot
-version: 10.1.0
+version: 10.1.1
 description: Supports hot reloading/hot code push of Angel3 servers on file changes.
 homepage: https://angel3-framework.web.app/
 repository: https://github.com/dart-backend/angel/

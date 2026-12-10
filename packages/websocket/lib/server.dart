@@ -292,9 +292,15 @@ class AngelWebSocket {
           );
         }
 
-        socket.request
-          ..container!.registerSingleton<AuthToken>(token)
-          ..container!.registerSingleton(user, as: user.runtimeType);
+        // As AngelAuth's user type, of which AngelAuth, its checks and its
+        // hooks read it, and as its own type, which may differ, as that of
+        // a Map, for handlers that inject it so.
+        var container = socket.request.container!
+          ..registerSingleton<AuthToken>(token)
+          ..registerSingleton(user, as: auth.userType);
+        if (user.runtimeType != auth.userType) {
+          container.registerSingleton(user, as: user.runtimeType);
+        }
         socket._onAuthenticated.add(null);
         socket.send(authenticatedEvent, {
           'token': token.serialize(auth.hmac),

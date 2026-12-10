@@ -101,8 +101,8 @@ For a certificate your browser trusts, use e.g. `mkcert localhost 127.0.0.1`. Wi
 * The VM's sources are reloaded (with the VM service, and `hotReload: true`), then `createServer` makes a new server. Requests that come meanwhile wait for it, for at most `timeout`. Once it serves, the old one is closed: its WebSockets, then, once the requests it is answering are done (or after `shutdownGracePeriod`, default 10 s), its shutdown hooks and its app.
 * If `createServer` throws, or the reload fails, the error is logged, and the last good server goes on serving; the next change tries again.
 * Without the VM service, a change makes the server again, of the code already loaded, as for files it reads (templates, configuration).
-* Paths that are relative, and `Glob`s, are of the current working directory. A `Glob` also matches files created after the start.
-* `reload()` reloads on demand; one called during a reload returns once the reload after it has run. `close()` answers the requests waiting for a reload with `503`, stops watching, closes the server and the app, and gives the terminal back.
+* Paths that are relative, and relative `Glob`s, are of the current working directory; an absolute `Glob` is of its own directory. A `Glob` also matches files created after the start. A `Uri` path must be of a file or a package.
+* `reload()` reloads on demand, of the VM's sources too when the reloader hot reloads (pass `hot: false` to only make the server again). It returns once the new server serves; the old one closes after. One called during a reload returns once the reload after it has run. `close()` answers the requests waiting for a reload with `503`, stops watching, closes the server and the app, and gives the terminal back.
 * A `Glob` watches only the directory of its leading segments without wildcards (`lib` of `lib/**.dart`).
 
 ## Customising Response Header

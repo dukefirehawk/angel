@@ -5,6 +5,7 @@
 ### Fixes in 10.1.1
 
 * **Authentication:** An expired JWT, and one of another IP address (with `enforceIp`), are refused with a 401, as `angel3_auth` 10.3.0 refuses them over HTTP, where they were a 403, so that clients sign in again
+* **Authentication:** The user of a socket that signs in is registered as the `User` type of its `AngelAuth`, of `AngelAuth.userType` of `angel3_auth` 10.3.0, which this version requires, as well as of its own type, so that the role checks and service hooks of `angel3_auth` find a user of a `Map` or of a subclass of `User`, where they answered the socket 401
 
 ## 10.1.0
 

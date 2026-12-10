@@ -128,6 +128,45 @@ void main() {
       expect(await authenticate(AuthToken(userId: 'foo')), 'ok');
     });
 
+    test('registers a user of a Map as the user type of AngelAuth, whose '
+        'role checks pass once the socket signs in', () async {
+      var admin = AngelAuth<Map<String, String>?>(
+        jwtKey: 'key',
+        serializer: (_) async => 'foo',
+        deserializer: (id) async => {'name': 'foo'},
+        enforceIp: false,
+        authoritiesOf: (user, token) => const Authorities(roles: {'admin'}),
+      );
+      var other = await Server.start(
+        configure: (app, _) async {
+          await app.configure(admin.configureServer);
+          var secrets = app.use('/api/secrets', MapService()) as HookedService;
+          secrets.beforeAll(restrictToRoles(['admin']));
+          await secrets.create({'text': 'hidden'});
+        },
+      );
+      var client = await other.client();
+      try {
+        var secrets = client.service('api/secrets');
+        // Before it signs in: refused, which is stored of the socket.
+        var refused = client.onError.first.then((e) => e.statusCode);
+        await secrets.index();
+        expect(await refused.timeout(const Duration(seconds: 3)), 401);
+
+        var authenticated = client.onAuthenticated.first;
+        client.authenticateViaJwt(
+          AuthToken(userId: 'foo').serialize(admin.hmac),
+        );
+        await authenticated.timeout(const Duration(seconds: 3));
+        var listed = next(client, 'api/secrets::indexed');
+        await secrets.index();
+        expect((await listed)?.data, [containsPair('text', 'hidden')]);
+      } finally {
+        await client.close();
+        await other.close();
+      }
+    });
+
     test('refuses an expired JWT', () async {
       var expired = AuthToken(
         userId: 'foo',

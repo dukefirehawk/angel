@@ -101,6 +101,13 @@ class AngelAuth<User> {
   /// request.
   final RoleHierarchy? roleHierarchy;
 
+  /// The type of the users of this instance, [User], under which a user is
+  /// registered in the container of a request: one that signs a user in
+  /// itself, as `angel3_websocket` does a socket, registers it as this, so
+  /// that `AngelAuth`, its checks and its hooks find it. The runtime type of
+  /// a user may differ, as of a `Map` or a subclass of [User].
+  Type get userType => User;
+
   /// Fires the result of [deserializer] whenever a user signs in to the
   /// application, to those listening then.
   ///
@@ -303,8 +310,6 @@ class AngelAuth<User> {
     return user;
   }
 
-  /// The [Authorities] of the user of [req]: of the user it has already, as
-  /// of a login, or else of its JWT.
   /// The [Authorities] of each request, with the user they are of.
   final Expando<_StoredAuthorities<User>> _storedAuthorities = Expando(
     'authorities',
@@ -331,6 +336,8 @@ class AngelAuth<User> {
     return authorities;
   }
 
+  /// The [Authorities] of the user of [req]: of the user it has already, as
+  /// of a login, or else of its JWT.
   Future<Authorities> _authoritiesOf(RequestContext req) async {
     var container = req.container!;
     User user;

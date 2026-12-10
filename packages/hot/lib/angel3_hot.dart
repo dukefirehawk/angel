@@ -48,6 +48,20 @@ class HotReloader {
   String? _isolateId;
   bool _started = false, _closed = false;
 
+  /// Whether reloads reload the VM's sources: [hotReload], once the VM
+  /// service is reached, as `startServer` finds.
+  bool _isHot = false;
+
+  /// Whether the hotkeys put `stdin` out of line and echo modes.
+  bool _hotkeysOn = false;
+
+  /// The `startServer` that runs, and the `close` that ran.
+  Future<HttpServer>? _starting;
+  Future<void>? _closing;
+
+  /// The servers that reloads replaced, being closed.
+  final Set<Future<void>> _killing = {};
+
   /// The reload that runs, and the one asked for meanwhile, which runs after
   /// it, as one of all the reloads asked for meanwhile.
   Future<void>? _reloading;
@@ -109,8 +123,9 @@ class HotReloader {
   /// Initializes a hot reloader that proxies the server created by [generator].
   ///
   /// [paths] can contain [FileSystemEntity], [Uri], [String] and [Glob] only.
-  /// URI's can be `package:` URI's as well. A relative path, or [Glob], is
-  /// of the current working directory, as `dart run` is started in.
+  /// URI's can be `file:` or `package:` URI's. A relative path, or [Glob], is
+  /// of the current working directory, as `dart run` is started in; an
+  /// absolute [Glob] is of its own directory.
   HotReloader(
     this.generator,
     Iterable paths, {
@@ -136,21 +151,53 @@ class HotReloader {
           'Hot reload paths must be a FileSystemEntity, a Uri, a String or a Glob',
         );
       }
+      if (path is Uri &&
+          path.scheme != '' &&
+          path.scheme != 'file' &&
+          path.scheme != 'package') {
+        throw ArgumentError.value(
+          path,
+          'paths',
+          'Hot reload paths of a Uri must be of a file or a package',
+        );
+      }
       _paths.add(path);
     }
   }
 
   /// Stops watching, closes the server and the current app, and gives the
   /// terminal back its line and echo modes.
-  Future close() async {
-    if (_closed) return;
+  ///
+  /// Called while `startServer` runs, it returns once that has stopped and
+  /// closed what it made, and `startServer` throws a [StateError].
+  Future close() => _closing ??= _close();
+
+  Future<void> _close() async {
     _closed = true;
+    var starting = _starting;
+    if (starting != null) {
+      try {
+        await starting;
+      } catch (_) {
+        // It saw that this was closed, or failed, and closed what it made:
+        // its error is that of startServer.
+        return;
+      }
+      // It was done before it could see that this was closed.
+    }
+    await _release();
+  }
+
+  /// Closes all that was made: of [close], or of a `startServer` that
+  /// failed or was closed.
+  Future<void> _release() async {
     _debounceTimer?.cancel();
     for (var sub in _subscriptions) {
       await sub.cancel();
     }
     _subscriptions.clear();
-    if (enableHotkeys && _started) {
+    if (_hotkeysOn) {
+      _hotkeysOn = false;
       try {
         stdin.echoMode = stdin.lineMode = true;
       } catch (_) {
@@ -174,6 +221,7 @@ class HotReloader {
     var server = _server;
     _server = null;
     if (server != null) await _killServer(server);
+    await Future.wait(_killing.toList());
     await _client?.dispose();
     await _onChange.close();
   }
@@ -238,7 +286,18 @@ class HotReloader {
 
   /// Handles [request] with the current server, or, while there is none (as
   /// during a reload), once there is one, for at most [timeout].
+  ///
+  /// Once closed, it answers [request] with `503`, as no server will come.
   Future handleRequest(HttpRequest request) async {
+    if (_closed) {
+      sendError(
+        request,
+        HttpStatus.serviceUnavailable,
+        '503 Service Unavailable',
+        'The server is shutting down.',
+      );
+      return;
+    }
     if (_server != null) {
       return await _handle(request);
     }
@@ -298,51 +357,81 @@ class HotReloader {
 
   /// Starts listening to requests and filesystem events.
   ///
-  /// Throws a [StateError] if it has already started, or been closed.
+  /// Throws a [StateError] if it has already started, or been closed, or is
+  /// closed before it is done; it then closes what it made. If it fails, it
+  /// closes what it made too, and the reloader may not be started again.
   Future<HttpServer> startServer([
     String address = '127.0.0.1',
     int port = 3000,
-  ]) async {
-    if (_started || _closed) {
+  ]) {
+    if (_closed) {
+      throw StateError('The HotReloader has been closed.');
+    }
+    if (_started) {
       throw StateError('The HotReloader has already been started.');
     }
     _started = true;
-    _server = await _generateServer();
+    var starting = _starting = _start(address, port);
+    return starting.whenComplete(() => _starting = null);
+  }
 
-    if (_paths.isEmpty) {
-      _logWarning(
-        'You have instantiated a HotReloader without providing any filesystem paths to watch.',
-      );
+  Future<HttpServer> _start(String address, int port) async {
+    /// Stops, as one that was closed meanwhile.
+    void checkOpen() {
+      if (_closed) {
+        throw StateError('The HotReloader was closed while it started.');
+      }
     }
 
-    var isHot = hotReload && _vmServiceEnabled;
-    if (hotReload && !isHot) {
-      _logWarning(
-        'You have instantiated a HotReloader without passing `--enable-vm-service` or `--observe` to the Dart VM. Hot reloading will be disabled: on a change, the server is only made again, of the code already loaded.',
+    try {
+      _server = await _generateServer();
+      checkOpen();
+
+      if (_paths.isEmpty) {
+        _logWarning(
+          'You have instantiated a HotReloader without providing any filesystem paths to watch.',
+        );
+      }
+
+      var isHot = hotReload && _vmServiceEnabled;
+      if (hotReload && !isHot) {
+        _logWarning(
+          'You have instantiated a HotReloader without passing `--enable-vm-service` or `--observe` to the Dart VM. Hot reloading will be disabled: on a change, the server is only made again, of the code already loaded.',
+        );
+      }
+      if (isHot) isHot = await _connectToVm();
+      _isHot = isHot;
+      checkOpen();
+
+      _subscriptions.add(
+        _onChange.stream.listen((e) => _scheduleReload(e.path)),
       );
+      await _listenToFilesystem();
+      checkOpen();
+
+      var context = securityContext;
+      var server = _io = context == null
+          ? await HttpServer.bind(address, port)
+          : await HttpServer.bindSecure(
+              address,
+              port,
+              context,
+              requestClientCertificate: requestClientCertificate,
+            );
+      checkOpen();
+      _subscriptions.add(server.listen(handleRequest));
+      _flushQueue();
+
+      if (enableHotkeys) await _listenToHotkeys(server, isHot);
+      checkOpen();
+
+      return server;
+    } catch (_) {
+      // Closed meanwhile, or failed: what was made is closed, once.
+      _closed = true;
+      await _release();
+      rethrow;
     }
-    if (isHot) isHot = await _connectToVm();
-
-    _subscriptions.add(
-      _onChange.stream.listen((e) => _scheduleReload(e.path, hot: isHot)),
-    );
-    await _listenToFilesystem();
-
-    var context = securityContext;
-    var server = _io = context == null
-        ? await HttpServer.bind(address, port)
-        : await HttpServer.bindSecure(
-            address,
-            port,
-            context,
-            requestClientCertificate: requestClientCertificate,
-          );
-    _subscriptions.add(server.listen(handleRequest));
-    _flushQueue();
-
-    if (enableHotkeys) await _listenToHotkeys(server, isHot);
-
-    return server;
   }
 
   /// Connects to the VM service, of the isolate this runs in; whether it
@@ -425,6 +514,7 @@ class HotReloader {
 
     try {
       stdin.lineMode = stdin.echoMode = false;
+      _hotkeysOn = true;
     } catch (_) {
       // Not a terminal.
     }
@@ -469,8 +559,15 @@ class HotReloader {
       } else if (path is Uri) {
         if (path.scheme == 'package') {
           var uri = await Isolate.resolvePackageUri(path);
-          await _listenToStat((uri ?? path).toFilePath());
+          if (uri == null || uri.scheme != 'file') {
+            _logWarning(
+              'Unable to watch "$path": its package could not be found.',
+            );
+          } else {
+            await _listenToStat(uri.toFilePath());
+          }
         } else {
+          // Of a file, as the constructor allows no other.
           await _listenToStat(path.toFilePath());
         }
       } else {
@@ -482,8 +579,11 @@ class HotReloader {
   }
 
   /// The directory that holds all that [glob] can match: that of its
-  /// leading segments without wildcards, of [cwd], or [cwd] itself.
-  static String _globRoot(Glob glob, String cwd) {
+  /// leading segments without wildcards, of [cwd] if relative, or else [cwd]
+  /// itself; `null` for an absolute [glob] of no directory that exists,
+  /// whose files would all be watched.
+  static String? _globRoot(Glob glob, String cwd) {
+    var absolute = p.isAbsolute(glob.pattern);
     var literal = <String>[];
     for (var segment in glob.pattern.split('/')) {
       if (segment.contains(RegExp(r'[*?\[{]'))) break;
@@ -491,11 +591,13 @@ class HotReloader {
     }
     // The last literal segment may be the name of a file.
     while (literal.isNotEmpty) {
-      var dir = p.join(cwd, p.joinAll(literal));
-      if (Directory(dir).existsSync()) return dir;
+      var path = literal.join('/');
+      var dir = absolute ? p.normalize(path) : p.join(cwd, path);
+      // Not the root of the file system, as of `/**`.
+      if (dir != p.rootPrefix(dir) && Directory(dir).existsSync()) return dir;
       literal.removeLast();
     }
-    return cwd;
+    return absolute ? null : cwd;
   }
 
   /// Watches the directory of [glob] for files that it matches, including
@@ -503,11 +605,20 @@ class HotReloader {
   Future<void> _listenToGlob(Glob glob) async {
     var cwd = Directory.current.path;
     var root = _globRoot(glob, cwd);
+    if (root == null) {
+      _logWarning(
+        'Unable to watch "$glob": no directory of its leading segments exists.',
+      );
+      return;
+    }
+    var absolute = p.isAbsolute(glob.pattern);
     var watcher = DirectoryWatcher(root);
     _subscriptions.add(
       watcher.events.listen(
         (e) {
-          if (glob.matches(p.relative(e.path, from: cwd))) _onChange.add(e);
+          // As the pattern is: absolute, or of the working directory.
+          var path = absolute ? e.path : p.relative(e.path, from: cwd);
+          if (glob.matches(path)) _onChange.add(e);
         },
         onError: (Object e) {
           _logWarning('Could not listen to file changes of $glob: $e');
@@ -580,25 +691,31 @@ class HotReloader {
       await app.close();
     } catch (e, st) {
       _logWarning('The old server could not be closed.', e, st);
-    } finally {
-      app.logger.clearListeners();
     }
+    // Its logger's listeners are not cleared: a logger is often shared, as
+    // the root one, and clearing one that is not the root clears the root's.
   }
 
   /// Reloads after [debounce], as one reload of the changes until then.
-  void _scheduleReload(String reason, {required bool hot}) {
+  void _scheduleReload(String reason) {
     _debounceTimer?.cancel();
-    _debounceTimer = Timer(debounce, () => reload(reason: reason, hot: hot));
+    _debounceTimer = Timer(debounce, () => reload(reason: reason));
   }
 
   /// Reloads the VM's sources, if [hot], and makes a new server of
   /// [generator], which replaces the current one, once made.
   ///
+  /// [hot] defaults to whether reloads reload the VM's sources: [hotReload],
+  /// with the VM service reached. `false` makes the server again, of the
+  /// code already loaded; `true` without the VM service warns and does so.
+  ///
   /// Reloads run one at a time: those asked for while one runs run once it
   /// is done, as one reload, which their futures are of. Returns once the
-  /// server is replaced, or, if it failed, logged.
-  Future<void> reload({String reason = '[reload]', bool hot = false}) {
+  /// new server serves, or, if it failed, once that is logged; the old one
+  /// is closed after, once the requests it is answering are done.
+  Future<void> reload({String reason = '[reload]', bool? hot}) {
     if (_closed) return Future.value();
+    hot ??= _isHot;
     if (_reloading != null) {
       _reloadAgainHot = _reloadAgainHot || hot;
       return (_followUp ??= Completer<void>()).future;
@@ -658,20 +775,31 @@ class HotReloader {
     _server = next;
     _reloadLogger = null;
     _flushQueue();
-    if (old != null) await _killServer(old);
+    // Not awaited, so that a request it is answering, as a long poll, does
+    // not hold the next reload back; close() waits for it.
+    if (old != null) {
+      late Future<void> killing;
+      killing = _killServer(old).whenComplete(() => _killing.remove(killing));
+      _killing.add(killing);
+    }
   }
 
-  /// Reloads the VM's sources, or warns that it could not.
+  /// Reloads the VM's sources, or warns that it cannot, without the VM
+  /// service. Throws if they could not be reloaded, as of a compile error,
+  /// so that the last good server goes on serving.
   Future<void> _reloadSources() async {
     var client = _client, isolateId = _isolateId;
     if (client == null || isolateId == null) {
-      _logWarning('Hot reload failed - isolate id does not exist.');
+      _logWarning(
+        'Hot reload unavailable - the VM service is not connected; the '
+        'server is made again, of the code already loaded.',
+      );
       return;
     }
     var report = await client.reloadSources(isolateId);
     if (report.success != true) {
       var notices = report.json?['notices'];
-      _logWarning(
+      throw StateError(
         'Hot reload failed - perhaps some sources have not been generated yet.'
         '${notices == null ? '' : '\n$notices'}',
       );

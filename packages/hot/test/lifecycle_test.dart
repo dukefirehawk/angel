@@ -22,6 +22,9 @@ class Apps {
   Duration delay = const Duration(milliseconds: 300);
   Completer<void>? gate;
 
+  /// Completed once a server starts answering `/slow`: a request in flight.
+  final slowStarted = Completer<void>();
+
   Future<Angel> generate() async {
     await gate?.future;
     var n = made.length + 1;
@@ -33,6 +36,7 @@ class Apps {
     app.shutdownHooks.add((_) => db.open = false);
     app.get('/', (req, res) => 'v$n');
     app.get('/slow', (req, res) async {
+      if (!slowStarted.isCompleted) slowStarted.complete();
       await Future.delayed(delay);
       return db.open ? 'v$n open' : 'v$n CLOSED';
     });
@@ -70,7 +74,8 @@ void main() {
     var (hot, server) = await start();
     addTearDown(hot.close);
     var response = http.get(url(server, '/slow'));
-    await Future.delayed(const Duration(milliseconds: 50));
+    // Not a fixed delay: the first request may take longer to arrive.
+    await apps.slowStarted.future;
     await hot.reload();
     expect((await response).body, '"v1 open"');
     // And then it closes.
@@ -83,10 +88,11 @@ void main() {
     var (hot, server) = await start(grace: const Duration(milliseconds: 100));
     addTearDown(hot.close);
     var response = http.get(url(server, '/slow'));
-    await Future.delayed(const Duration(milliseconds: 50));
+    await apps.slowStarted.future;
+    // It returns once the new server serves, not once the old one closes.
     await hot.reload();
-    expect(apps.dbs.first.open, isFalse);
     expect((await response).body, '"v1 CLOSED"');
+    expect(apps.dbs.first.open, isFalse);
   });
 
   test('close answers the requests that wait for a reload with 503', () async {
@@ -151,5 +157,117 @@ void main() {
       () => HotReloader(apps.generate, [42], enableHotkeys: false),
       throwsArgumentError,
     );
+  });
+
+  test('an absolute Glob watches the directory it names', () async {
+    var tmp = Directory.systemTemp.createTempSync('angel3_hot_abs');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    var views = Directory('${tmp.absolute.path}/views')..createSync();
+
+    var (hot, _) = await start(paths: [Glob('${views.path}/**.html')]);
+    addTearDown(hot.close);
+    File('${views.path}/a.html').writeAsStringSync('yes');
+    for (var i = 0; i < 50 && apps.made.length < 2; i++) {
+      await Future.delayed(const Duration(milliseconds: 100));
+    }
+    expect(apps.made, hasLength(2));
+  });
+
+  test('a Uri of neither a file nor a package is refused when it is made', () {
+    expect(
+      () => HotReloader(apps.generate, [
+        Uri.parse('https://example.com/a.dart'),
+      ], enableHotkeys: false),
+      throwsArgumentError,
+    );
+  });
+
+  test('a package that cannot be found is warned of, not a failure', () async {
+    var (hot, server) = await start(
+      paths: [Uri.parse('package:no_such_package_xyz/a.dart')],
+    );
+    addTearDown(hot.close);
+    expect((await http.get(url(server, '/'))).body, '"v1"');
+    expect(apps.logs.first, contains(contains('could not be found')));
+  });
+
+  test('a long request does not hold the next reload back', () async {
+    apps.delay = const Duration(seconds: 2);
+    var (hot, server) = await start();
+    addTearDown(hot.close);
+    var response = http.get(url(server, '/slow'));
+    await apps.slowStarted.future;
+    var clock = Stopwatch()..start();
+    await hot.reload();
+    await hot.reload();
+    expect(clock.elapsed, lessThan(const Duration(seconds: 1)));
+    expect((await response).body, '"v1 open"');
+  });
+
+  test('a reload keeps the listeners of a shared logger', () async {
+    var records = <String>[];
+    var sub = Logger.root.onRecord.listen((r) => records.add(r.message));
+    addTearDown(sub.cancel);
+    var shared = Logger('angel3_hot_shared');
+    var hot = HotReloader(
+      () => Angel()..logger = shared,
+      const [],
+      hotReload: false,
+      enableHotkeys: false,
+    );
+    addTearDown(hot.close);
+    await hot.startServer('127.0.0.1', 0);
+    await hot.reload();
+    // Once the old server is closed.
+    await Future.delayed(const Duration(milliseconds: 50));
+    shared.info('after the reload');
+    expect(records, contains('after the reload'));
+  });
+
+  group('close', () {
+    test('during startServer closes what it made, and it throws', () async {
+      apps.gate = Completer<void>();
+      var hot = HotReloader(
+        apps.generate,
+        const [],
+        hotReload: false,
+        enableHotkeys: false,
+      );
+      var starting = hot.startServer('127.0.0.1', 0);
+      // While the generator runs.
+      await Future.delayed(const Duration(milliseconds: 50));
+      var closing = hot.close();
+      apps.gate!.complete();
+      await expectLater(starting, throwsStateError);
+      await closing;
+      expect(apps.dbs.single.open, isFalse);
+    });
+
+    test('before startServer makes it refuse to start', () async {
+      var hot = HotReloader(apps.generate, const [], enableHotkeys: false);
+      await hot.close();
+      expect(
+        () => hot.startServer('127.0.0.1', 0),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            contains('been closed'),
+          ),
+        ),
+      );
+    });
+
+    test('makes requests handed to it later a 503', () async {
+      var (hot, _) = await start();
+      await hot.close();
+      var own = await HttpServer.bind('127.0.0.1', 0);
+      addTearDown(own.close);
+      own.listen(hot.handleRequest);
+      var clock = Stopwatch()..start();
+      var response = await http.get(Uri.parse('http://127.0.0.1:${own.port}/'));
+      expect(response.statusCode, 503);
+      expect(clock.elapsed, lessThan(const Duration(seconds: 2)));
+    });
   });
 }

@@ -115,7 +115,7 @@ To sign a user in from your own code, use `login` with an `AuthToken` you have v
 
 A handler gets the request's user with `req.container!.makeAsync<User>()`.
 
-- **`requireAuthentication<User>()`** refuses a request without a user with a 401 and a `WWW-Authenticate: Bearer` challenge. Called with `throwError: false`, it returns `false` instead.
+- **`requireAuthentication<User>()`** refuses a request without a user with a 401 and a `WWW-Authenticate: Bearer` challenge. Called with `throwError: false`, it returns `false` instead, for no JWT or one that isn't valid; another error, as a 503 from a deserializer whose database is down, is still thrown.
 - **`forceBasicAuth<User>()`** answers a request with no JWT with a 401 and a `WWW-Authenticate: Basic` challenge, so a browser asks for a username and password. Its realm is `angel3_auth` by default; pass `realm` for another one.
 - **An invalid JWT**, such as one that has expired, one of another IP address with `enforceIp`, or one whose user no longer exists, gets a 401 from both.
 - **API documents.** Both are tagged with a `SecurityRequirement` of `angel3_framework`, so the OpenAPI documents of `angel3_openapi` list the security of the routes they protect, of `chain` too.

@@ -9,7 +9,7 @@ resolution: workspace
 environment:
   sdk: '>=3.14.0 <4.0.0'
 dependencies:
-  angel3_auth: ^10.0.0
+  angel3_auth: ^10.3.0
   angel3_client: ^10.0.0
   angel3_container: ^10.0.0
   angel3_framework: ^10.0.0
