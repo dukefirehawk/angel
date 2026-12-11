@@ -1,6 +1,6 @@
 # Issue 2 benchmark
 
-Compares the Angel3, Shelf and Relic apps of [issue 2](../../../../doc/issues/issue-2.md), plus the same routes on plain `dart:io` as the ceiling a framework on `dart:io` can reach.
+Compares the Angel3, Shelf and Relic apps of [issue 2](../../doc/issues/issue-2.md), plus the same routes on plain `dart:io` as the ceiling a framework on `dart:io` can reach.
 
 ## Contents
 
@@ -37,7 +37,20 @@ dart run bin/profile.dart ws://127.0.0.1:8181/ws 8 200 > results/profile.txt &
 build/load/bundle/bin/load -d 9 'GET /user/*'
 ```
 
-## Results
+## Current results
+
+Run on 2026-11-28 with the code of the workspace (framework 10.3.0, so after fixes 1–6 below), Dart 3.14.1, as in the first run below: servers with 2 isolates on 2 cores, the load generator with 2 isolates on the other 2, and 64 connections. Each figure is the mean of two 10 s runs, in requests per second ([results/run-10-workspace-10.3.0.txt](results/run-10-workspace-10.3.0.txt)). No run had errors or non-2xx responses.
+
+| Route | dart:io | Angel3 | Shelf | Relic | Angel3 / Shelf | Angel3 / dart:io |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `GET /` | 29,377 | 20,371 | 19,189 | 41,643 | 106% | 69% |
+| `GET /user/42` (same path) | 20,386 | 15,002 | 13,763 | 40,590 | 109% | 74% |
+| `GET /user/*` (new path each request) | 20,272 | 13,410 | 13,147 | 39,277 | 102% | 66% |
+| `POST /user` | 28,150 | 19,740 | 16,975 | 41,801 | 116% | 70% |
+
+The servers ran one after another, not alternated, so the ratios are good to a few percent: Angel3 is level with Shelf on `GET /user/*`, and ahead on the other routes, where the first run had it at 63–89% of Shelf. Relic is not comparable (see finding 1). The rest of this document is the investigation that got here, from the first run on.
+
+## First results
 
 Run on 2026-11-25, Dart 3.14.1, Linux x64 with 4 CPUs. Servers had 2 isolates on 2 cores, and the load generator 2 isolates on the other 2 cores, with 64 connections. Each figure is the mean of two 10 s runs after a 3 s warmup, in requests per second (see [results/run-1.txt](results/run-1.txt)). No run had errors or non-2xx responses.
 

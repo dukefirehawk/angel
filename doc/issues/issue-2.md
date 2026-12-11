@@ -1,6 +1,6 @@
 # Issue 2
 
-Why Angel3 is much slower than Shelf and Relic?
+Is Angel3 slower than Shelf and Relic?
 
 ## Angel3
 
