@@ -26,7 +26,11 @@ class LocalAuthStrategy<User> extends AuthStrategy<User> {
   final _log = Logger('LocalAuthStrategy');
 
   final RegExp _rgxBasic = RegExp(r'^Basic (.+)$', caseSensitive: false);
-  final RegExp _rgxUsrPass = RegExp(r'^([^:]+):(.+)$');
+
+  /// A user-id of no `:`, then a password, either of which may be empty,
+  /// and the password hold line breaks (RFC 7617): empty ones are refused
+  /// with a 401, as those of a form are.
+  final RegExp _rgxUsrPass = RegExp(r'^([^:]*):(.*)$', dotAll: true);
 
   LocalAuthVerifier<User> verifier;
   String usernameField;
@@ -63,7 +67,9 @@ class LocalAuthStrategy<User> extends AuthStrategy<User> {
 
     if (basic != null) {
       var (username, password) = _basicCredentials(basic.group(1)!);
-      verificationResult = await verifier(username, password);
+      if (_validateString(username) && _validateString(password)) {
+        verificationResult = await verifier(username, password);
+      }
 
       if (verificationResult == null) {
         res

@@ -20,6 +20,9 @@
 ### Fixes in 10.3.0
 
 * **`requireAuthentication`:** Called with `throwError: false`, it returns `false` only for a request of no JWT or of one that is not valid, a 401; another error of the user's resolution, as a 503 of a deserializer whose database is down, is thrown
+* **`logout`:** It tells `onLogout` of the user of the request's JWT, where it told it only if a handler before it had read the user, as `requireAuthentication`; a request of no JWT, or of one that is not valid, is logged out of no one. The README says that without a `successRedirect` it goes on to the handlers after it
+* **Basic credentials:** An empty password is a 401 with a Basic challenge, as one that is not valid, where it was a 400, and a password may hold line breaks (RFC 7617)
+* **Logging:** `ExternalAuthOptions` logs as `ExternalAuthOptions`, where it logged as `VirtualDirectory`
 
 ## 10.2.0
 

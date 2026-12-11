@@ -226,10 +226,13 @@ An app has one `AngelAuth`, of one `User` type: a second one throws in `configur
 
 ### Logging out
 
-`logout` expires the `token` cookie, tells `onLogout`, and redirects to `successRedirect` if you give one. No handler after it runs once it has redirected.
+`logout` expires the `token` cookie, tells `onLogout` of the request's user, of its JWT, and redirects to `successRedirect` if you give one. No handler after it runs once it has redirected. Without a `successRedirect`, it goes on to the handlers after it, which answer the request; on a route of its own, it would answer 404.
 
 ```dart
 app.post('/auth/logout', auth.logout(AngelAuthOptions(successRedirect: '/')));
+
+// Or, answering of a handler after it:
+app.post('/api/logout', chain([auth.logout(), (req, res) => {'ok': true}]));
 ```
 
 A JWT is not revoked. A copy of it stays valid until it expires.

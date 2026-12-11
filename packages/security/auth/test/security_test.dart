@@ -307,6 +307,87 @@ void main() {
     expect(cookie.expires!.isBefore(DateTime.now()), isTrue);
   });
 
+  group('logout tells onLogout', () {
+    late Site site;
+    late List<String?> events;
+
+    setUp(() async {
+      site = Site();
+      await site.start();
+      site.app.post(
+        '/api/logout',
+        chain([
+          site.auth.logout(),
+          (req, res) => {'ok': true},
+        ]),
+      );
+      events = [];
+      site.auth.onLogout.listen(events.add);
+    });
+
+    test('of the user of a JWT that no handler read before', () async {
+      var jwt = site.jwt(AuthToken(userId: 'alice', lifeSpan: 60000));
+      var got = await site.send(
+        'POST',
+        '/api/logout',
+        headers: {'authorization': 'Bearer $jwt'},
+      );
+      await Future.delayed(Duration.zero);
+      expect(got.status, 200);
+      expect(events, ['Alice']);
+    });
+
+    test(
+      'of no one, without a warning, on an app it did not configure',
+      () async {
+        var other = Angel();
+        var http = AngelHttp(other);
+        other.post(
+          '/logout',
+          chain([
+            site.auth.logout(),
+            (req, res) => {'ok': true},
+          ]),
+        );
+        var warnings = <LogRecord>[];
+        var sub = Logger.root.onRecord
+            .where((r) => r.level >= Level.WARNING)
+            .listen(warnings.add);
+        addTearDown(sub.cancel);
+        var rq = MockHttpRequest('POST', Uri.parse('/logout'));
+        await rq.close();
+        await http.handleRequest(rq);
+        await rq.response.drain<void>();
+        await Future.delayed(Duration.zero);
+        expect(rq.response.statusCode, 200);
+        expect(events, isEmpty);
+        expect(warnings, isEmpty);
+      },
+    );
+
+    test(
+      'of no one, of an expired JWT, and still expires the cookie',
+      () async {
+        var jwt = site.jwt(
+          AuthToken(
+            userId: 'alice',
+            lifeSpan: 1000,
+            issuedAt: DateTime.now().subtract(const Duration(days: 1)),
+          ),
+        );
+        var got = await site.send(
+          'POST',
+          '/api/logout',
+          headers: {'authorization': 'Bearer $jwt'},
+        );
+        await Future.delayed(Duration.zero);
+        expect(got.status, 200);
+        expect(events, isEmpty);
+        expect(got.cookies.singleWhere((c) => c.name == 'token').maxAge, 0);
+      },
+    );
+  });
+
   group('a malformed JWT is a 401, not a server error', () {
     late Site site;
 
@@ -437,6 +518,37 @@ void main() {
         headers: {'authorization': 'Basic %%%'},
       );
       expect(got.status, 400);
+    });
+
+    test(
+      'Basic credentials of an empty password are a 401, not a 400',
+      () async {
+        var got = await site.send(
+          'POST',
+          '/login',
+          headers: {
+            'authorization': 'Basic ${base64.encode(utf8.encode('alice:'))}',
+          },
+        );
+        expect(got.status, 401);
+        expect(got.headers.value('www-authenticate'), startsWith('Basic'));
+      },
+    );
+
+    test('a Basic password may hold a line break', () async {
+      String? seen;
+      site.auth.strategies['local'] = LocalAuthStrategy<String?>((u, p) {
+        seen = p;
+        return null;
+      }, allowBasic: true);
+      await site.send(
+        'POST',
+        '/login',
+        headers: {
+          'authorization': 'Basic ${base64.encode(utf8.encode('alice:a\nb'))}',
+        },
+      );
+      expect(seen, 'a\nb');
     });
   });
 

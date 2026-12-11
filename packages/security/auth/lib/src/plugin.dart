@@ -668,18 +668,41 @@ class AngelAuth<User> {
     _emit(_onLogin, user);
   }
 
+  /// The user of [req], as its JWT has it, even if no handler asked for it
+  /// yet, or `null` if it has none: no JWT, or one that cannot authenticate
+  /// it, as an expired one. Any other error, as of a [deserializer] that
+  /// fails, is logged, so that the user is still logged out.
+  Future<User?> _userToLogOut(RequestContext req) async {
+    var container = req.container;
+    if (container == null) return null;
+    if (container.has<User>()) return container.make<User>();
+    // As requireAuthentication: of an app that this did not configure, or a
+    // request of no JWT, there is no user to read.
+    if (!container.has<Future<User>>() || getJwt(req) == null) return null;
+    try {
+      return await container.makeAsync<User>();
+    } on AngelHttpException catch (e) {
+      if (e.statusCode == 401) return null;
+      _log.warning('The user of a logout could not be read: $e');
+      return null;
+    } catch (e, st) {
+      _log.warning('The user of a logout could not be read.', e, st);
+      return null;
+    }
+  }
+
   /// Log an authenticated user out: the `token` cookie, if [allowCookie], is
-  /// expired, so the browser drops it.
+  /// expired, so the browser drops it, and [onLogout] is told of the user,
+  /// if the request has one, as of its JWT.
+  ///
+  /// Without a `successRedirect`, the request goes on to the handlers after
+  /// it, which answer it.
   ///
   /// A JWT is not revoked: one that was copied stays valid until it expires.
   RequestHandler logout([AngelAuthOptions<User>? options]) {
     return (RequestContext req, ResponseContext res) async {
-      if (req.container?.has<User>() == true) {
-        var user = req.container?.make<User>();
-        if (user != null) {
-          _emit(_onLogout, user);
-        }
-      }
+      var user = await _userToLogOut(req);
+      if (user != null) _emit(_onLogout, user);
 
       if (allowCookie == true) {
         res.cookies.removeWhere((cookie) => cookie.name == 'token');

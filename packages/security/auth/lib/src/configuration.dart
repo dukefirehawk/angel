@@ -5,7 +5,7 @@ import 'package:logging/logging.dart';
 
 /// A common class containing parsing and validation logic for third-party authentication configuration.
 class ExternalAuthOptions {
-  static final _log = Logger('VirtualDirectory');
+  static final _log = Logger('ExternalAuthOptions');
 
   /// The user's identifier, otherwise known as an "application id".
   final String clientId;
