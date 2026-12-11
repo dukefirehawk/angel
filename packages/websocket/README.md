@@ -41,17 +41,28 @@ void main() async {
 
 ```
 
-Filtering events is easy with hooked services. Just return a `bool`, whether synchronously or asynchronously.
+**What is broadcast:** by default, every `HookedService` of the app sends the result of each `create`, `modify`, `update` and `remove` to every connected socket, signed in or not, whoever the record belongs to. That includes calls over HTTP. `configureServer` wires every `HookedService`, including those added later, so filter the events of a service whose records are not for everyone (see below), or pass `params['broadcast'] = false` to a call that should not be broadcast. `restrictToOwner` of `angel3_auth` limits what a service returns, not what is broadcast. Events are encoded with the `serializer` of `AngelWebSocket`, `json.encode` by default, not with `app.serializer`: an event that it cannot encode, as one of a `DateTime`, is logged and not sent, and the call still succeeds.
+
+Filtering events is easy with hooked services. Just return a `bool`, whether synchronously or asynchronously. A filter of the service, in the `configuration` of the service that `app.use` returns, applies to all of its events, and one in the `params` of a call to that call's event. A filter that throws, as one that reads the user of a socket that has none, is logged, and its socket is not sent the event:
 
 ```dart
-myService.properties['ws:filter'] = (HookedServiceEvent e, WebSocketContext socket) async {
+myService.configuration['ws:filter'] =
+    (HookedServiceEvent e, WebSocketContext socket) async {
   return true;
-}
+};
 
-myService.index({
-  'ws:filter': (e, socket) => ...;
+myService.create(data, {
+  'ws:filter': (HookedServiceEvent e, WebSocketContext socket) => true,
 });
 ```
+
+**Several servers:** an app that runs on several nodes can pass `AngelWebSocket` a `synchronizationChannel`, of `WebSocketEvent`s, which gives each event to the other nodes, to send to their sockets. An event with a filter is not given to them, as the filter cannot go with it, and they would send it to all of their sockets: only the sockets of the node where the change was made are sent it.
+
+**Signing in as it connects:** a socket is signed in with the JWT of its upgrade request, if `AngelAuth` is configured: of the `Authorization` header, as the `io` and `flutter` clients send `authToken`, or of the query, if `allowTokenInQuery`. A JWT that is refused, as one that has expired, leaves the socket signed out. Once the socket is upgraded, its `request` is closed, and has no headers, cookies or IP address: use `socket.ip` for the client's address. If you build a `WebSocketContext` yourself, in an override of `handleRequest`, read `req.ip` before the upgrade and pass it as `ip`.
+
+**Shutting down:** as the app shuts down, its sockets are closed, with code `1000` and the reason "The server is shutting down.", so that clients reconnect to the next server. Each client has `closeTimeout` (5 seconds by default) to answer, after which its socket is no longer handled.
+
+**Origins:** `allowedOrigins` is empty by default, which allows connections from every origin. A browser sends its cookies with the upgrade request, even to a socket that another site opens, so the `token` cookie of `AngelAuth` signs a socket in only if `allowedOrigins` is set to your site's origins: otherwise another site could open a socket in the user's name (cross-site WebSocket hijacking). A handler before `handleRequest` that reads the JWT, as `requireAuthentication`, signs it in whatever the origin. Without `allowedOrigins`, a query token, if `allowTokenInQuery`, signs the socket in even when a cookie is sent too. Once `allowedOrigins` is set, a connection with no `Origin` header, as most clients outside a browser make, is refused too.
 
 #### Without a Controller
 
@@ -158,7 +169,9 @@ The provided clients also automatically try to reconnect their WebSockets when d
 
 They also provide streams of data that pump out filtered data as it comes in from the server.
 
-Clients can even perform authentication over WebSockets.
+Clients can even perform authentication over WebSockets, with `authenticateViaJwt`. A client that reconnects signs its new socket in again, with the JWT the server last sent back, before the actions queued meanwhile; the actions sent right after `authenticateViaJwt` run as its user, without waiting for `onAuthenticated`. A JWT that the server refuses is not kept, and one that it refuses with a `401` on a reconnection, as one that has expired, is not sent again; one that fails otherwise, as with a `500`, is kept. `logout` forgets the JWT and closes the socket, which the server cannot sign out, so the client connects again signed out. A client with `authToken` set is signed in with it as it connects: the `io` and `flutter` clients send it with the upgrade request, and the browser client, which cannot, by an `authenticate` action.
+
+A socket that is signed in can sign in again as the same user, as with a refreshed JWT, but not as another: that is refused with a `409`, so reconnect to switch users. Once its JWT expires, its actions other than `authenticate` are refused with a `401`, before they reach `onAction`, `socket.on` or a `WebSocketController`, until it signs in again with a fresh one. The filters of broadcasts still see its user, as the server cannot sign the socket out.
 
 #### In the Browser
 

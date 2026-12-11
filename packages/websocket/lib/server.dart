@@ -14,6 +14,8 @@ import 'package:belatuk_merge_map/belatuk_merge_map.dart';
 import 'package:logging/logging.dart';
 import 'package:stream_channel/stream_channel.dart';
 import 'package:web_socket_channel/io.dart';
+import 'package:web_socket_channel/status.dart' as status;
+import 'package:web_socket_channel/web_socket_channel.dart' show WebSocketSink;
 
 import 'angel3_websocket.dart';
 import 'constants.dart';
@@ -60,6 +62,10 @@ class AngelWebSocket {
   /// is allowed is used.
   final List<String> allowedProtocols;
 
+  /// How long the app's shutdown waits for each client to answer the close
+  /// of its socket. Default: 5 seconds.
+  final Duration closeTimeout;
+
   /// If `true`, then clients can authenticate their WebSockets by sending a valid JWT.
   final bool allowAuth;
 
@@ -76,6 +82,10 @@ class AngelWebSocket {
   Logger get _log => app.logger;
 
   /// Used to notify other nodes of an event's firing. Good for scaled applications.
+  ///
+  /// An event with a filter is not given to it: the filter, a function of
+  /// the service event, cannot go with it, and the other nodes would send
+  /// the event to all of their sockets. Their clients miss it.
   final StreamChannel<WebSocketEvent>? synchronizationChannel;
 
   /// Fired on any [WebSocketAction], to those listening when it comes.
@@ -106,53 +116,107 @@ class AngelWebSocket {
     this.deserializer,
     this.allowedOrigins = const [],
     this.allowedProtocols = const [],
+    this.closeTimeout = const Duration(seconds: 5),
   }) {
     serializer ??= json.encode;
     deserializer ??= (params) => params;
   }
 
+  /// The hook of [hookupService], that broadcasts the events of the
+  /// service at [path].
+  ///
+  /// Its filter is the `ws:filter` of the `configuration` of [service], the
+  /// [HookedService] it is wired to, as `app.use` returns it; or else of the
+  /// inner service, which the events name; or else of the `params` of the
+  /// call.
   FutureOr<dynamic> Function(HookedServiceEvent<dynamic, dynamic, Service> e)
-  serviceHook(String path) {
+  serviceHook(String path, [HookedService? service]) {
     return (HookedServiceEvent e) async {
       if (e.params['broadcast'] == false) return;
 
       var event = await transformEvent(e);
       event.eventName = '$path::${event.eventName}';
 
-      dynamic filter(WebSocketContext socket) {
-        if (e.service.configuration.containsKey('ws:filter')) {
-          return e.service.configuration['ws:filter'](e, socket);
-        } else if (e.params.containsKey('ws:filter')) {
-          return e.params['ws:filter'](e, socket);
-        } else {
-          return true;
-        }
-      }
+      // None if there is none, so that the event is given to the other
+      // nodes, which [batchEvent] does not do of a filtered one.
+      var configured =
+          service != null && service.configuration.containsKey('ws:filter')
+          ? service.configuration['ws:filter']
+          : e.service.configuration.containsKey('ws:filter')
+          ? e.service.configuration['ws:filter']
+          : e.params['ws:filter'];
 
-      await batchEvent(event, filter: filter);
+      await batchEvent(
+        event,
+        filter: configured == null
+            ? null
+            : (WebSocketContext socket) => configured(e, socket),
+      );
     };
   }
 
   /// Slates an event to be dispatched.
+  ///
+  /// An event that [serializer] cannot encode, as one of a `DateTime`, which
+  /// `json.encode` does not, is logged and not sent, nor given to
+  /// [synchronizationChannel]: the call whose event it is has succeeded.
+  ///
+  /// An event with a [filter] is sent only to the sockets of this node, and
+  /// not given to [synchronizationChannel], as the filter cannot go with it.
   Future<void> batchEvent(
     WebSocketEvent event, {
     Function(WebSocketContext socket)? filter,
     bool notify = true,
   }) async {
+    // Once, rather than for each socket, and whether or not any is
+    // connected, so that an event that cannot be encoded fails alike.
+    String encoded;
+    try {
+      encoded = (serializer ?? json.encode)(event.toJson());
+    } catch (e, st) {
+      _log.warning(
+        'The event "${event.eventName}" could not be serialized, so it is not '
+        'sent to any socket',
+        e,
+        st,
+      );
+      return;
+    }
+
     // Default implementation will just immediately fire events. Of a copy of
     // the clients, as one may disconnect while a filter runs.
     for (var client in List.of(_clients)) {
       dynamic result = true;
       if (filter != null) {
-        result = await filter(client);
+        // Not sent to the socket of a filter that fails, as one that reads
+        // the user of a socket that has none: the call whose event it is
+        // has succeeded, and the other sockets are still sent it.
+        try {
+          result = await filter(client);
+        } catch (e, st) {
+          _log.warning(
+            'The filter of "${event.eventName}" failed, so it is not sent to '
+            'a socket',
+            e,
+            st,
+          );
+          continue;
+        }
       }
       if (result == true && !client._closed) {
-        client.channel.sink.add((serializer ?? json.encode)(event.toJson()));
+        client.channel.sink.add(encoded);
       }
     }
 
     if (synchronizationChannel != null && notify != false) {
-      synchronizationChannel!.sink.add(event);
+      if (filter == null) {
+        synchronizationChannel!.sink.add(event);
+      } else {
+        _log.fine(
+          'The event "${event.eventName}" is filtered, so it is not given to '
+          'the other nodes',
+        );
+      }
     }
   }
 
@@ -268,39 +332,39 @@ class AngelWebSocket {
       try {
         var auth = socket.request.container!.make<AngelAuth>();
         var jwt = action.params['query']['jwt'] as String;
-        var token = AuthToken.validate(jwt, auth.hmac);
+        // Of the IP address of the upgrade request, as the socket's request
+        // has none once it is upgraded.
+        var (token, user) = await _verify(auth, jwt, socket.ip);
+        // Closed meanwhile: its streams are closed, and no one is told.
+        if (socket._closed) return;
 
-        if (auth.enforceIp && socket.request.ip != token.ipAddress) {
-          throw AngelHttpException.notAuthenticated(
-            message: 'JWT cannot be accessed from this IP address.',
-          );
-        }
-
-        if (token.lifeSpan > -1) {
-          var expiry = token.issuedAt.add(
-            Duration(milliseconds: token.lifeSpan.toInt()),
-          );
-          if (!expiry.isAfter(DateTime.now())) {
-            throw AngelHttpException.notAuthenticated(message: 'Expired JWT.');
+        // A socket that has a user already, as of an earlier authenticate,
+        // or of the JWT of its upgrade request that a handler read, keeps
+        // it: the container cannot replace it. A JWT of the same user, as a
+        // refreshed one, is accepted; one of another is refused.
+        var current = await _userIdOf(socket, auth);
+        if (socket._closed) return;
+        if (current != null) {
+          if (current != token.userId) {
+            throw AngelHttpException(
+              statusCode: 409,
+              message:
+                  'This WebSocket is signed in as another user. Reconnect to '
+                  'sign in as this one.',
+            );
           }
+          // Of which the actions after it are refused once it expires.
+          socket._token = token;
+          socket._onAuthenticated.add(null);
+          socket.send(authenticatedEvent, {
+            'token': token.serialize(auth.hmac),
+            'data': socket.request.container!.make(auth.userType),
+          });
+          return;
         }
 
-        Object? user = await auth.deserializer(token.userId);
-        if (user == null) {
-          throw AngelHttpException.notAuthenticated(
-            message: 'The user of the JWT does not exist.',
-          );
-        }
-
-        // As AngelAuth's user type, of which AngelAuth, its checks and its
-        // hooks read it, and as its own type, which may differ, as that of
-        // a Map, for handlers that inject it so.
-        var container = socket.request.container!
-          ..registerSingleton<AuthToken>(token)
-          ..registerSingleton(user, as: auth.userType);
-        if (user.runtimeType != auth.userType) {
-          container.registerSingleton(user, as: user.runtimeType);
-        }
+        _register(socket.request.container!, auth, token, user);
+        socket._token = token;
         socket._onAuthenticated.add(null);
         socket.send(authenticatedEvent, {
           'token': token.serialize(auth.hmac),
@@ -319,6 +383,130 @@ class AngelWebSocket {
     }
   }
 
+  /// Checks [jwt], of a client at [ip], as `AngelAuth` checks one over
+  /// HTTP, and finds its user. Throws a `401` if its signature is wrong, if
+  /// it has expired, if `AngelAuth.enforceIp` and it was issued to another
+  /// IP address, or if its user does not exist.
+  Future<(AuthToken, Object)> _verify(
+    AngelAuth auth,
+    String jwt,
+    String ip,
+  ) async {
+    var token = AuthToken.validate(jwt, auth.hmac);
+
+    if (auth.enforceIp && ip != token.ipAddress) {
+      throw AngelHttpException.notAuthenticated(
+        message: 'JWT cannot be accessed from this IP address.',
+      );
+    }
+
+    if (token.isExpired()) {
+      throw AngelHttpException.notAuthenticated(message: 'Expired JWT.');
+    }
+
+    Object? user = await auth.deserializer(token.userId);
+    if (user == null) {
+      throw AngelHttpException.notAuthenticated(
+        message: 'The user of the JWT does not exist.',
+      );
+    }
+    return (token, user);
+  }
+
+  /// Makes [user] and [token] those of [container]: [user] as AngelAuth's
+  /// user type, of which AngelAuth, its checks and its hooks read it, and as
+  /// its own type, which may differ, as that of a Map, for handlers that
+  /// inject it so.
+  static void _register(
+    Container container,
+    AngelAuth auth,
+    AuthToken token,
+    Object user,
+  ) {
+    container
+      ..registerSingleton<AuthToken>(token)
+      ..registerSingleton(user, as: auth.userType);
+    if (user.runtimeType != auth.userType) {
+      container.registerSingleton(user, as: user.runtimeType);
+    }
+  }
+
+  /// Signs the socket of [req] in with the JWT of the upgrade request, if
+  /// any, and returns its token: once it is upgraded, the request has no
+  /// headers or cookies to read it from. A JWT that is refused, as one that
+  /// has expired, leaves it signed out, as over HTTP.
+  ///
+  /// Of the `Authorization` header, or of the query if
+  /// `AngelAuth.allowTokenInQuery`; of the `token` cookie only if
+  /// [allowedOrigins] is set, as a browser sends cookies to a socket that
+  /// another site opens too. Not if [allowAuth] is `false`, or if a handler
+  /// before this one has signed the request in already.
+  Future<AuthToken?> _signInOfRequest(RequestContext req) async {
+    var container = req.container;
+    if (!allowAuth || container == null || !container.has<AngelAuth>()) {
+      return null;
+    }
+    var auth = container.make<AngelAuth>();
+    if (container.has(auth.userType)) return null;
+    var jwt = auth.getJwt(req);
+    if (jwt == null) return null;
+    var ofCookie =
+        req.headers?.value('authorization') == null &&
+        auth.allowCookie &&
+        req.cookies.any((c) => c.name == 'token' && c.value == jwt);
+    if (ofCookie && allowedOrigins.isEmpty) {
+      // Of the query, which getJwt reads after the cookie, if allowed.
+      jwt = auth.allowTokenInQuery ? req.uri?.queryParameters['token'] : null;
+      if (jwt == null || jwt.isEmpty) return null;
+    }
+
+    try {
+      var (token, user) = await _verify(auth, jwt, req.ip);
+      _register(container, auth, token, user);
+      return token;
+    } on AngelHttpException catch (e) {
+      _log.fine('The JWT of a WebSocket upgrade request was refused', e);
+    } catch (e, st) {
+      _log.warning('Failed to sign a WebSocket in with its JWT', e, st);
+    }
+    return null;
+  }
+
+  /// The ID of the user that [socket] is signed in as already, if any: of
+  /// its [AuthToken], or else of its user, as [AngelAuth.serializer] gives
+  /// it.
+  Future<String?> _userIdOf(WebSocketContext socket, AngelAuth auth) async {
+    var container = socket.request.container!;
+    if (container.has<AuthToken>()) return container.make<AuthToken>().userId;
+    if (container.has(auth.userType)) {
+      return await auth.serializer(container.make(auth.userType));
+    }
+    return null;
+  }
+
+  /// Whether the JWT that [socket] is signed in with has expired: the last
+  /// one it signed in with, or else that of its upgrade request, if a
+  /// handler read it.
+  bool _signInExpired(WebSocketContext socket) {
+    var token = socket._token;
+    if (token == null) {
+      var container = socket.request.container;
+      if (container == null || !container.has<AuthToken>()) return false;
+      token = container.make<AuthToken>();
+    }
+    return token.isExpired();
+  }
+
+  /// Whether [data] is an `authenticate` action.
+  static bool _isAuthenticate(Object? data) {
+    try {
+      var fromJson = json.decode(data.toString());
+      return fromJson is Map && fromJson['eventName'] == authenticateAction;
+    } on FormatException {
+      return false;
+    }
+  }
+
   /// Hooks a service up to have its events broadcasted.
   dynamic hookupService(Pattern path, HookedService service) {
     var localPath = path.toString();
@@ -328,7 +516,7 @@ class AngelWebSocket {
       HookedServiceEvent.modified,
       HookedServiceEvent.updated,
       HookedServiceEvent.removed,
-    ], serviceHook(localPath));
+    ], serviceHook(localPath, service));
     _servicesAlreadyWired.add(localPath);
   }
 
@@ -347,7 +535,32 @@ class AngelWebSocket {
   dynamic handleData(WebSocketContext socket, data) async {
     // Of a socket that has closed, whose streams are closed.
     if (socket._closed) return;
+    // After the authenticate actions before it, if any is being handled,
+    // so that an action sent right after one runs as its user: of each, as
+    // another may start while it waits. Those waiting resume in the order
+    // they came.
+    for (
+      var authenticating = socket._authenticating;
+      authenticating != null;
+      authenticating = socket._authenticating
+    ) {
+      await authenticating;
+      if (socket._closed) return;
+    }
     try {
+      // As over HTTP, where each request checks the JWT: the user stays in
+      // the socket's container, which cannot remove it. Refused before the
+      // action reaches anyone, as the handlers of a [WebSocketController].
+      if (_signInExpired(socket) && !_isAuthenticate(data)) {
+        socket.sendError(
+          AngelHttpException.notAuthenticated(
+            message:
+                'The JWT of this WebSocket has expired. Sign in again as the '
+                'same user, or reconnect.',
+          ),
+        );
+        return;
+      }
       socket._onData.add(data);
       var fromJson = json.decode(data.toString());
       if (fromJson is! Map) {
@@ -375,7 +588,17 @@ class AngelWebSocket {
       socket.on._add(eventName, actionData);
 
       if (eventName == authenticateAction) {
-        await handleAuth(action, socket);
+        // handleAuth sends its errors to the socket, and does not throw.
+        var running = socket._authenticating = Future<void>.sync(
+          () => handleAuth(action, socket),
+        ).catchError((_) {});
+        try {
+          await running;
+        } finally {
+          if (identical(socket._authenticating, running)) {
+            socket._authenticating = null;
+          }
+        }
       }
 
       var split = eventName.split('::');
@@ -453,6 +676,35 @@ class AngelWebSocket {
     }
 
     app.shutdownHooks.add((_) => synchronizationChannel?.sink.close());
+    // Not closed with the HTTP server, from which the sockets are detached:
+    // otherwise clients are not told, and keep the process running.
+    app.shutdownHooks.add((_) => closeClients());
+  }
+
+  /// Closes the sockets of all clients, all at once, and waits for each to
+  /// answer for at most [closeTimeout]. Runs as the app shuts down.
+  ///
+  /// With `1000`, and a reason that says so: an app may not send `1001 Going
+  /// Away`, which `package:web_socket` refuses.
+  Future<void> closeClients() async {
+    await Future.wait(
+      List.of(_clients).map((client) async {
+        try {
+          await client
+              .close(status.normalClosure, 'The server is shutting down.')
+              .timeout(closeTimeout);
+        } on TimeoutException {
+          _log.warning(
+            'A WebSocket did not answer its close in $closeTimeout; it is '
+            'left to close.',
+          );
+          // No longer handled, as of an app that has shut down.
+          _disconnected(client);
+        } catch (e, st) {
+          _log.warning('Failed to close a WebSocket', e, st);
+        }
+      }),
+    );
   }
 
   /// Handles an incoming [WebSocketContext], whose origin and protocol
@@ -465,21 +717,23 @@ class AngelWebSocket {
 
     socket.request.container?.registerSingleton<WebSocketContext>(socket);
 
-    void disconnected() {
-      if (!_clients.remove(socket)) return;
-      socket._markClosed();
-      _onDisconnect.add(socket);
-    }
-
     socket.channel.stream.listen(
       (data) {
         _onData.add(data);
         handleData(socket, data);
       },
-      onDone: disconnected,
-      onError: (e) => disconnected(),
+      onDone: () => _disconnected(socket),
+      onError: (e) => _disconnected(socket),
       cancelOnError: true,
     );
+  }
+
+  /// Forgets [socket], which has closed, or is left to close, closes its
+  /// streams, and fires [onDisconnection], once.
+  void _disconnected(WebSocketContext socket) {
+    if (!_clients.remove(socket)) return;
+    socket._markClosed();
+    _onDisconnect.add(socket);
   }
 
   /// Throws a `403 Forbidden` if [allowedOrigins] does not allow the origin
@@ -527,6 +781,9 @@ class AngelWebSocket {
       }
       _checkOrigin(req);
       var protocol = _protocolOf(req);
+      // Read before it is upgraded, after which the request is closed.
+      var ip = req.ip;
+      var token = await _signInOfRequest(req);
 
       res.detach();
       var ws = await WebSocketTransformer.upgrade(
@@ -534,7 +791,13 @@ class AngelWebSocket {
         protocolSelector: protocol == null ? null : (_) => protocol,
       );
       var channel = IOWebSocketChannel(ws);
-      var socket = WebSocketContext(channel, req, res, serializer: serializer);
+      var socket = WebSocketContext(
+        channel,
+        req,
+        res,
+        serializer: serializer,
+        ip: ip,
+      ).._token = token;
       scheduleMicrotask(() => handleClient(socket));
       return false;
     } else if (req is Http2RequestContext && res is Http2ResponseContext) {

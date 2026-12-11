@@ -29,6 +29,19 @@ abstract class BaseWebSocketClient extends BaseAngelClient {
   /// Whether the client is trying to reconnect, of [_reconnect].
   bool _reconnecting = false;
 
+  /// The JWT the socket was signed in with, as the server sent it back: a
+  /// socket connected again is signed in with it first, as the server's
+  /// sign-in was of the old one. [logout] forgets it.
+  String? _jwt;
+
+  /// The JWT a new socket was signed in with, of [jwtOnConnect], until the
+  /// server answers: forgotten, with [_jwt], if it refuses it.
+  String? _signingInWith;
+
+  /// The last JWT of [jwtOnConnect] that the server refused with a 401,
+  /// which is not sent again until a sign-in is accepted.
+  String? _refusedJwt;
+
   final StreamController _onData = StreamController.broadcast();
   final StreamController<WebSocketEvent> _onAllEvents =
       StreamController<WebSocketEvent>.broadcast();
@@ -159,11 +172,52 @@ abstract class BaseWebSocketClient extends BaseAngelClient {
     }
 
     _socket = socket;
+    _signingInWith = null;
     listen();
+    // Signed in before the actions queued meanwhile, unless one of them
+    // signs in itself. Its answer is the first error or `authenticated` of
+    // the socket, as the server holds the actions after it.
+    var jwt = jwtOnConnect;
+    if (jwt != null &&
+        jwt.isNotEmpty &&
+        jwt != _refusedJwt &&
+        !_queue.any((a) => a.eventName == authenticateAction)) {
+      _signingInWith = jwt;
+      socket.sink.add(serialize(_authenticateAction(jwt)));
+    }
     while (_queue.isNotEmpty) {
       socket.sink.add(serialize(_queue.removeFirst()));
     }
     return socket;
+  }
+
+  /// The JWT that a new socket is signed in with, before the actions queued
+  /// meanwhile: by default, that of the last sign-in the server accepted, if
+  /// any.
+  @protected
+  String? get jwtOnConnect => _jwt;
+
+  /// Forgets the JWT of the socket, and closes it, as the server cannot sign
+  /// it out: the client then connects again, signed out, unless
+  /// [reconnectOnClose] is `false`.
+  @override
+  Future<void> logout() async {
+    await super.logout();
+    _jwt = null;
+    _signingInWith = null;
+    _queue.removeWhere((a) => a.eventName == authenticateAction);
+    var socket = _socket;
+    if (socket == null) return;
+    // Not reconnected by [listen], after the interval: at once.
+    _socket = null;
+    await socket.sink.close(status.normalClosure);
+    if (reconnectOnClose && !_closed) {
+      try {
+        await connect(timeout: reconnectInterval);
+      } catch (_) {
+        unawaited(_reconnect());
+      }
+    }
   }
 
   /// Tries to connect again, one attempt at a time, every
@@ -254,13 +308,36 @@ abstract class BaseWebSocketClient extends BaseAngelClient {
               on._add(name, event);
             }
 
+            // Of the socket of the client, not of one it has left, as on
+            // logout, whose answers are not of its sign-in.
+            var current = identical(_socket, socket);
             if (name == errorEvent) {
               var data = event.data;
-              _onError.add(
-                AngelHttpException.fromMap(data is Map ? data : const {}),
+              var error = AngelHttpException.fromMap(
+                data is Map ? data : const {},
               );
+              // The first error after the sign-in of a new socket, which is
+              // its answer, unless one came before it, as of the app's
+              // onConnect. A 401 is of a JWT that is no longer valid, as one
+              // that has expired: not sent again. Of another, as a 500 of a
+              // user that could not be found, it is kept.
+              var jwt = _signingInWith;
+              if (current && jwt != null) {
+                _signingInWith = null;
+                if (error.statusCode == 401) {
+                  _refusedJwt = jwt;
+                  if (_jwt == jwt) _jwt = null;
+                }
+              }
+              _onError.add(error);
             } else if (name == authenticatedEvent) {
               var authResult = AngelAuthResult.fromMap(event.data as Map?);
+              if (current) {
+                _signingInWith = null;
+                _refusedJwt = null;
+                // Of the sign-in accepted, for a reconnection.
+                if (authResult.token case var token?) _jwt = token;
+              }
               _onAuthenticated.add(authResult);
             } else if (name != null && name.isNotEmpty) {
               var split = name
@@ -305,16 +382,20 @@ abstract class BaseWebSocketClient extends BaseAngelClient {
   }
 
   /// Attempts to authenticate a WebSocket, using a valid JWT.
+  ///
+  /// Once the server accepts it, the socket is signed in again with the JWT
+  /// it sends back whenever the client reconnects, until [logout]. One it
+  /// refuses is not kept.
   void authenticateViaJwt(String? jwt) {
-    sendAction(
-      WebSocketAction(
-        eventName: authenticateAction,
-        params: {
-          'query': {'jwt': jwt},
-        },
-      ),
-    );
+    sendAction(_authenticateAction(jwt));
   }
+
+  WebSocketAction _authenticateAction(String? jwt) => WebSocketAction(
+    eventName: authenticateAction,
+    params: {
+      'query': {'jwt': jwt},
+    },
+  );
 }
 
 /// A [Service] that asynchronously interacts with the server.

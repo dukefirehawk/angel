@@ -60,18 +60,14 @@ class WebSockets extends BaseWebSocketClient {
     return ctrl.stream;
   }
 
+  /// The JWT of the last sign-in over the socket, or else [authToken]: a
+  /// browser cannot send it in a header, and in the URL it would be logged.
+  @override
+  String? get jwtOnConnect => super.jwtOnConnect ?? authToken;
+
   @override
   Future<WebSocketChannel> getConnectedWebSocket() {
-    var url = websocketUri;
-
-    if (authToken?.isNotEmpty == true) {
-      url = url.replace(
-        queryParameters: Map<String, String?>.from(url.queryParameters)
-          ..['token'] = authToken,
-      );
-    }
-
-    var socket = WebSocket(url.toString());
+    var socket = WebSocket(websocketUri.toString());
     var completer = Completer<WebSocketChannel>();
 
     socket
