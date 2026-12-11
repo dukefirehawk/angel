@@ -65,7 +65,10 @@ Future<Angel> createServer() async {
     'deflate': zlib.encoder,
   });
 
-  app.logger = Logger('angel')
+  // Detached: each app's own, whose listener the reloader clears when it
+  // closes the app. A listener added here to a shared logger, as
+  // Logger('angel'), would be added again on every reload.
+  app.logger = Logger.detached('angel')
     ..onRecord.listen((rec) {
       print(rec);
       if (rec.error != null) {
@@ -98,11 +101,11 @@ For a certificate your browser trusts, use e.g. `mkcert localhost 127.0.0.1`. Wi
 ## How a reload works
 
 * Changes are gathered for `debounce` (default 200 ms), and trigger one reload; reloads run one at a time, and changes during one trigger one more after it.
-* The VM's sources are reloaded (with the VM service, and `hotReload: true`), then `createServer` makes a new server. Requests that come meanwhile wait for it, for at most `timeout`. Once it serves, the old one is closed: its WebSockets, then, once the requests it is answering are done (or after `shutdownGracePeriod`, default 10 s), its shutdown hooks and its app.
-* If `createServer` throws, or the reload fails, the error is logged, and the last good server goes on serving; the next change tries again.
+* The VM's sources are reloaded (with the VM service, and `hotReload: true`), then `createServer` makes a new server. Requests that come meanwhile wait for it, for at most `timeout`. Once it serves, the old one is closed: its WebSockets, then, once the requests it is answering are done (or after `shutdownGracePeriod`, default 10 s), its shutdown hooks, all at once, and its app. The WebSockets and the hooks are given at most `shutdownGracePeriod` each too; any not done by then are warned of and left to finish, and the old app may then stay open beside the new ones. A hook that fails is logged, and the others and the app's close still run.
+* If `createServer` throws, or the reload fails, the error is logged, and the last good server goes on serving; the next change tries again. An app whose startup hooks fail is closed, with its shutdown hooks.
 * Without the VM service, a change makes the server again, of the code already loaded, as for files it reads (templates, configuration).
 * Paths that are relative, and relative `Glob`s, are of the current working directory; an absolute `Glob` is of its own directory. A `Glob` also matches files created after the start. A `Uri` path must be of a file or a package.
-* `reload()` reloads on demand, of the VM's sources too when the reloader hot reloads (pass `hot: false` to only make the server again). It returns once the new server serves; the old one closes after. One called during a reload returns once the reload after it has run. `close()` answers the requests waiting for a reload with `503`, stops watching, closes the server and the app, and gives the terminal back.
+* `reload()` reloads on demand, of the VM's sources too when the reloader hot reloads (pass `hot: false` to only make the server again). It returns once the new server serves; the old one closes after, once the requests it is answering are done, or at the next reload, whichever comes first. One called during a reload, or during `startServer`, returns once the reload after it has run; one before `startServer` does nothing. `close()` answers the requests waiting for a reload with `503`, stops watching, closes the server and the app, and gives the terminal back. It closes the current app as a reload closes an old one, so it may take up to three times `shutdownGracePeriod` (WebSockets, requests, hooks): 30 s by default. Pressing "q" waits for it too.
 * A `Glob` watches only the directory of its leading segments without wildcards (`lib` of `lib/**.dart`).
 
 ## Customising Response Header
