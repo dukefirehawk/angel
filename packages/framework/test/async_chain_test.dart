@@ -15,13 +15,17 @@ void main() {
       late Angel app;
       late AngelHttp http;
       late List<String> ran;
+      late List<String> logged;
 
       setUp(() {
         ran = [];
+        logged = [];
         app = Angel(
           environment: const AngelEnvironment('production'),
           logger: Logger.detached('test'),
         );
+        // The errors logged, which production does not send to the client.
+        app.logger.onRecord.listen((r) => logged.add('${r.error}'));
         http = AngelHttp(app, useZone: useZone);
       });
 
@@ -135,7 +139,8 @@ void main() {
         );
         var (status, body) = await get('/a');
         expect(status, 500);
-        expect(body, contains('at once'));
+        expect(body, isNot(contains('at once')));
+        expect(logged, contains(contains('at once')));
         expect(ran, ['one']);
       });
 
@@ -153,7 +158,8 @@ void main() {
         );
         var (status, body) = await get('/a');
         expect(status, 500);
-        expect(body, contains('later'));
+        expect(body, isNot(contains('later')));
+        expect(logged, contains(contains('later')));
         expect(ran, ['one']);
       });
 

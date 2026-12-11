@@ -70,7 +70,8 @@ abstract class Driver<
     this.server = server;
 
     try {
-      await Future.wait(app.startupHooks.map(app.configure));
+      // Of the apps mounted on it too.
+      await app.runStartupHooks();
     } catch (e, st) {
       app.logger.severe('A startup hook failed; closing the server', e, st);
       this.server = null;
@@ -134,7 +135,8 @@ abstract class Driver<
     // available; app.close() tears those down and clears the hooks. It runs
     // even if a hook fails, and the hook's error is then rethrown.
     try {
-      await Future.wait(app.shutdownHooks.map(app.configure));
+      // Of the apps mounted on it too, which app.close() closes.
+      await app.runShutdownHooks();
     } finally {
       await app.close();
     }
@@ -312,7 +314,11 @@ abstract class Driver<
             );
           }
 
-          var cacheKey = req.method + path;
+          // The method's length first, so that one key is of one method and
+          // path only: of `GET` and `users`, not also of `GE` and `Tusers`,
+          // which a method override can ask for. Otherwise a request could
+          // cache its routes, as a fallback, for another's.
+          var cacheKey = '${req.method.length}:${req.method}$path';
           var tuple = app.environment.isProduction
               ? _cachedResolve(cacheKey, resolveTuple)
               : resolveTuple();
@@ -361,11 +367,7 @@ abstract class Driver<
                   throw AngelHttpException.badRequest(message: e.message)
                     ..stackTrace = st;
                 }
-                throw AngelHttpException(
-                  stackTrace: st,
-                  statusCode: (e is AngelHttpException) ? e.statusCode : 500,
-                  message: e?.toString() ?? '500 Internal Server Error',
-                );
+                throw _unexpected(e, st);
               }, test: (e) => e is! AngelHttpException)
               .catchError((ee, StackTrace st) {
                 //print(">>>> Framework error: $ee");
@@ -375,11 +377,7 @@ abstract class Driver<
                 if (ee is AngelHttpException) {
                   e = ee;
                 } else {
-                  e = AngelHttpException(
-                    stackTrace: st,
-                    statusCode: 500,
-                    message: ee?.toString() ?? '500 Internal Server Error',
-                  );
+                  e = _unexpected(ee, st);
                 }
 
                 var error = e.error ?? e;
@@ -421,10 +419,7 @@ abstract class Driver<
                     } else if (error is AngelHttpException) {
                       e = error;
                     } else {
-                      e = AngelHttpException(
-                        stackTrace: stackTrace,
-                        message: error.toString(),
-                      );
+                      e = _unexpected(error, stackTrace);
                     }
 
                     app.logger.severe(e.message, error, trace);
@@ -471,6 +466,21 @@ abstract class Driver<
         }
       });
     });
+  }
+
+  /// The `500` an unexpected [error] of a request is answered with: of its
+  /// text in development, and in production of none, as it may tell what
+  /// clients should not know, as a connection string. It is logged either
+  /// way, as the exception's [AngelHttpException.error].
+  AngelHttpException _unexpected(Object? error, StackTrace stackTrace) {
+    var message = app.environment.isProduction ? null : error?.toString();
+    return message == null
+        ? AngelHttpException(stackTrace: stackTrace, error: error)
+        : AngelHttpException(
+            stackTrace: stackTrace,
+            error: error,
+            message: message,
+          );
   }
 
   /// Looks up [key] in [Angel.handlerCache], resolving and caching on a miss.
@@ -574,6 +584,9 @@ abstract class Driver<
           "${res.statusCode} ${req.method} ${req.uri} (${sw.elapsedMilliseconds} ms)",
         );
       }
+      // Of a handler that detached the response, and may still use the
+      // request: it closes it, as ResponseContext.detach says.
+      if (res.isDetached) return Future.value();
       return req.close();
     }
 

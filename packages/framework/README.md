@@ -120,6 +120,7 @@ Without it, the app runs in development mode, which is slower:
 
 * **Routes.** In production, the route tree, including groups and mounted routers, is flattened once, and the routes that a path resolves to are cached, for up to `app.maxHandlerCacheSize` paths (1024 by default). In development, every request resolves its path against the routes again.
 * **Timing.** In development, each request is also timed, for its log record.
+* **Errors.** An unexpected error of a request, one that is not an `AngelHttpException`, is answered with a `500` whose message is its text in development, and `500 Internal Server Error` in production, as the text may tell what clients should not know, such as a connection string. It is logged in both. An `AngelHttpException` that a handler throws keeps its message.
 
 `app.environment.isProduction` tells which mode an app runs in, and `Angel(environment: AngelEnvironment('production'))` sets it in code, such as in a test.
 

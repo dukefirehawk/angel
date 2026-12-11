@@ -142,7 +142,11 @@ void main() {
       await get('/a'); // /a is now the most recently used
       await get('/users/2'); // evicts /users/1
 
-      expect(app.handlerCache.keys, unorderedEquals(['GETa', 'GETusers/2']));
+      // Of the method's length, the method and the path.
+      expect(
+        app.handlerCache.keys,
+        unorderedEquals(['3:GETa', '3:GETusers/2']),
+      );
     });
 
     test(

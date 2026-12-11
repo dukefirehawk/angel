@@ -67,9 +67,11 @@ class Site {
     String method,
     String path, {
     Map<String, String> headers = const {},
+    List<Cookie> cookies = const [],
     Object? body,
   }) async {
     var rq = MockHttpRequest(method, Uri.parse(path));
+    rq.cookies.addAll(cookies);
     rq.headers.add('accept', 'application/json');
     headers.forEach(rq.headers.add);
     if (body != null) {
@@ -95,6 +97,37 @@ class Site {
 }
 
 void main() {
+  group('ignoreRequestJwt', () {
+    late Site site;
+
+    setUp(() async {
+      site = Site();
+      await site.start();
+      site.app.get('/ignored', (RequestContext req, ResponseContext res) async {
+        site.auth.ignoreRequestJwt(req);
+        return await req.container!.makeAsync<String?>();
+      });
+      site.app.get('/after', (RequestContext req, ResponseContext res) async {
+        await req.container!.makeAsync<String?>();
+        site.auth.ignoreRequestJwt(req);
+        return await req.container!.makeAsync<String?>();
+      });
+    });
+
+    test('makes the cookie of a request not count', () async {
+      var cookie = Cookie('token', site.jwt(AuthToken(userId: 'alice')));
+      expect((await site.send('GET', '/me', cookies: [cookie])).body, 'Alice');
+      var got = await site.send('GET', '/ignored', cookies: [cookie]);
+      expect(got.status, 401);
+    });
+
+    test('changes nothing of a request that has a user already', () async {
+      var cookie = Cookie('token', site.jwt(AuthToken(userId: 'alice')));
+      var got = await site.send('GET', '/after', cookies: [cookie]);
+      expect(got.body, 'Alice');
+    });
+  });
+
   group('revival', () {
     test('of an expired JWT is refused', () async {
       var site = Site(jwtLifeSpan: 1000);

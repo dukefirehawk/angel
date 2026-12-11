@@ -14,8 +14,10 @@ class WebSocketContext {
 
   /// The original [RequestContext].
   ///
-  /// It is closed once the socket is upgraded: it has no headers, cookies or
-  /// IP address then; see [ip].
+  /// With `angel3_framework` 10.5.0 or later it stays open until the socket
+  /// closes, when it is closed and its `shutdownHooks` run. Earlier versions
+  /// close it once the socket is upgraded, after which it has no headers,
+  /// cookies or IP address; see [ip].
   final RequestContext request;
 
   /// The original [ResponseContext].
@@ -48,10 +50,10 @@ class WebSocketContext {
   /// The IP address of the upgrade request, of [AngelWebSocket.handleRequest].
   final String? _ip;
 
-  /// The IP address of the client, as of the upgrade request: [request] has
-  /// none once it is upgraded, as it is closed, and gives `127.0.0.1`. Its
-  /// headers and cookies are gone too. Of a socket constructed without one,
-  /// that of [request].
+  /// The IP address of the client, as of the upgrade request, which
+  /// `angel3_framework` before 10.5.0 closes once it is upgraded, after which
+  /// it gives `127.0.0.1`. Of a socket constructed without one, that of
+  /// [request].
   String get ip => _ip ?? request.ip;
 
   /// Fired on any [WebSocketAction];

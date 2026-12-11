@@ -9,6 +9,7 @@
 
 ### New in 10.3.0
 
+* **Ignored JWTs:** `AngelAuth.ignoreRequestJwt` makes the JWT of a request not count: a later resolution of its user finds none, and is a `401`, as of a request without one. For a JWT that should not be trusted, such as the `token` cookie of a WebSocket's upgrade request, which a browser sends to a socket that another site opens too
 * **Roles and permissions:** `Authorities`, the roles and permissions of a request's user, which `AngelAuth` gives of each request, of a user that is `HasAuthorities` or of a new `authoritiesOf`, with the roles a new `roleHierarchy` (`RoleHierarchy`) adds; `await req.authorities` in a handler. Without either, a check throws a `StateError`, a 500, and never passes. `Authorities.fromClaims` reads roles kept in a JWT
 * **Route checks:** `requireRole`, `requireAnyRole`, `requireAllRoles`, `requirePermission`, `requireAnyPermission` and `requireThat`: a 401 with `WWW-Authenticate: Bearer` without a user, a 403 to a user without the authority, whose body does not name it, logged at `FINE` on the `angel3_auth` logger; `OPTIONS` passes. They are tagged with their roles, which `angel3_openapi` 10.2.0 lists in the `security` of their routes, with a 403
 * **Controller annotations:** `@RequireRole`, `@RequireAnyRole`, `@RequireAllRoles`, `@RequirePermission` and `@RequireAnyPermission`, of `HandlerAnnotation` of `angel3_framework` 10.5.0, which this version requires, on a controller or a method

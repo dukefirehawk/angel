@@ -34,6 +34,9 @@ class HttpResponseContext extends ResponseContext<HttpResponse> {
   }
 
   @override
+  bool get isDetached => _isDetached;
+
+  @override
   bool get headersSent => _streamInitialized;
 
   /// Closes the connection abruptly, which `dart:io` does for an error added

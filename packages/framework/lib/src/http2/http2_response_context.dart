@@ -61,6 +61,9 @@ class Http2ResponseContext extends ResponseContext<ServerTransportStream> {
   }
 
   @override
+  bool get isDetached => _isDetached;
+
+  @override
   RequestContext? get correspondingRequest => _req;
 
   Uri? get targetUri => _targetUri;

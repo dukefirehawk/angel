@@ -640,14 +640,27 @@ void main() {
           },
         );
         var token = AuthToken(userId: 'foo').serialize(query.hmac);
+        var expired = AuthToken(
+          userId: 'foo',
+          lifeSpan: 1000,
+          issuedAt: DateTime.now().subtract(const Duration(hours: 1)),
+        ).serialize(query.hmac);
         var socket = await WebSocket.connect(
           '${server.ws}?token=$token',
           headers: {'cookie': 'token=$token'},
         );
+        // Not of the cookie, once the query's JWT is refused, as a check
+        // asks AngelAuth for the user of the request.
+        var refused = await WebSocket.connect(
+          '${server.ws}?token=$expired',
+          headers: {'cookie': 'token=$token'},
+        );
         try {
           expect(await indexOver(socket), 'api/secrets::indexed');
+          expect(await indexOver(refused), 'error');
         } finally {
           await socket.close();
+          await refused.close();
           await server.close();
         }
       });
@@ -1193,6 +1206,36 @@ void main() {
         await client.close();
       }
     });
+
+    test(
+      'keeps the request of a socket open until the socket closes',
+      () async {
+        server = await Server.start();
+        var hooks = <String>[];
+        var seen = Completer<String?>();
+        server.sockets.onConnection.listen((socket) {
+          socket.request.shutdownHooks.add(() => hooks.add('ran'));
+          // After the upgrade, which the framework no longer closes it after.
+          Timer(const Duration(milliseconds: 50), () {
+            seen.complete(socket.request.headers?.value('x-test'));
+          });
+        });
+        var gone = server.sockets.onDisconnection.first;
+        var socket = await WebSocket.connect(
+          server.ws,
+          headers: {'x-test': 'still here'},
+        );
+        expect(
+          await seen.future.timeout(const Duration(seconds: 3)),
+          'still here',
+        );
+        expect(hooks, isEmpty);
+        await socket.close();
+        await gone.timeout(const Duration(seconds: 3));
+        await Future.delayed(const Duration(milliseconds: 50));
+        expect(hooks, ['ran']);
+      },
+    );
 
     test('closes its sockets as the app shuts down', () async {
       server = await Server.start();

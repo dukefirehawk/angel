@@ -439,7 +439,9 @@ class AngelWebSocket {
   /// Of the `Authorization` header, or of the query if
   /// `AngelAuth.allowTokenInQuery`; of the `token` cookie only if
   /// [allowedOrigins] is set, as a browser sends cookies to a socket that
-  /// another site opens too. Not if [allowAuth] is `false`, or if a handler
+  /// another site opens too. A cookie that does not count is ignored by
+  /// `AngelAuth` too, with `AngelAuth.ignoreRequestJwt`, which would read it
+  /// later of the request, which stays open. Not if [allowAuth] is `false`, or if a handler
   /// before this one has signed the request in already.
   Future<AuthToken?> _signInOfRequest(RequestContext req) async {
     var container = req.container;
@@ -454,10 +456,17 @@ class AngelWebSocket {
         req.headers?.value('authorization') == null &&
         auth.allowCookie &&
         req.cookies.any((c) => c.name == 'token' && c.value == jwt);
-    if (ofCookie && allowedOrigins.isEmpty) {
+    var untrusted = ofCookie && allowedOrigins.isEmpty;
+    if (untrusted) {
       // Of the query, which getJwt reads after the cookie, if allowed.
-      jwt = auth.allowTokenInQuery ? req.uri?.queryParameters['token'] : null;
-      if (jwt == null || jwt.isEmpty) return null;
+      var query = auth.allowTokenInQuery
+          ? req.uri?.queryParameters['token']
+          : null;
+      if (query == null || query.isEmpty) {
+        auth.ignoreRequestJwt(req);
+        return null;
+      }
+      jwt = query;
     }
 
     try {
@@ -469,6 +478,9 @@ class AngelWebSocket {
     } catch (e, st) {
       _log.warning('Failed to sign a WebSocket in with its JWT', e, st);
     }
+    // Nor of the cookie, which AngelAuth would read of the request, which
+    // stays open, once a check or hook asks for the socket's user.
+    if (untrusted) auth.ignoreRequestJwt(req);
     return null;
   }
 
@@ -734,6 +746,11 @@ class AngelWebSocket {
     if (!_clients.remove(socket)) return;
     socket._markClosed();
     _onDisconnect.add(socket);
+    // Not closed by the framework, from 10.5.0, as its response is
+    // detached: closed with the socket, so that its shutdown hooks run.
+    Future.sync(socket.request.close).catchError((Object e, StackTrace st) {
+      _log.warning('Failed to close the request of a WebSocket', e, st);
+    });
   }
 
   /// Throws a `403 Forbidden` if [allowedOrigins] does not allow the origin
@@ -781,7 +798,8 @@ class AngelWebSocket {
       }
       _checkOrigin(req);
       var protocol = _protocolOf(req);
-      // Read before it is upgraded, after which the request is closed.
+      // Read before it is upgraded, after which angel3_framework before
+      // 10.5.0 closes the request.
       var ip = req.ip;
       var token = await _signInOfRequest(req);
 

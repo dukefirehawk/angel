@@ -206,13 +206,39 @@ class Angel extends Routable {
 
   /// Plug-ins to be called right before server startup.
   ///
-  /// If the server is never started, they will never be called.
+  /// If the server is never started, they will never be called. Those of an
+  /// app [mount]ed on another run with the other's; see [runStartupHooks].
   final List<AngelConfigurer> startupHooks = [];
 
   /// Plug-ins to be called right before server shutdown.
   ///
-  /// If the server is never [close]d, they will never be called.
+  /// If the server is never [close]d, they will never be called. Those of an
+  /// app [mount]ed on another run with the other's; see [runShutdownHooks].
   final List<AngelConfigurer> shutdownHooks = [];
+
+  /// This app, and the apps [mount]ed on it, at any depth.
+  Iterable<Angel> get _withMounted sync* {
+    yield this;
+    for (var child in _children) {
+      yield* child._withMounted;
+    }
+  }
+
+  /// Runs the [startupHooks] of this app and of the apps [mount]ed on it, at
+  /// any depth, all at once, each with its own app, as a driver does before
+  /// it serves. Fails with the first error, once all are done.
+  Future<void> runStartupHooks() => Future.wait([
+    for (var app in _withMounted)
+      for (var hook in app.startupHooks) app.configure(hook),
+  ]);
+
+  /// Runs the [shutdownHooks] of this app and of the apps [mount]ed on it,
+  /// at any depth, all at once, each with its own app, as a driver does
+  /// before it [close]s it. Fails with the first error, once all are done.
+  Future<void> runShutdownHooks() => Future.wait([
+    for (var app in _withMounted)
+      for (var hook in app.shutdownHooks) app.configure(hook),
+  ]);
 
   /// Run once per response, before it is sent.
   ///
@@ -288,11 +314,35 @@ class Angel extends Routable {
   /// Shuts down the server, and closes any open [StreamController]s.
   ///
   /// The server will be **COMPLETELY DEFUNCT** after this operation!
+  ///
+  /// Closes the apps [mount]ed on it, and its services, all at once, and
+  /// completes once they are closed, as a service's close may release a
+  /// resource, as a database pool. One that fails is logged, and the first
+  /// error fails the returned future, once all are closed and this app's
+  /// state is cleared. It does not run the [shutdownHooks]: a driver runs
+  /// them first, with [runShutdownHooks].
   @override
-  Future<void> close() {
-    Future.forEach(services.values, (Service service) {
-      service.close();
-    });
+  Future<void> close() async {
+    Object? error;
+    StackTrace? errorTrace;
+    void failed(Object e, StackTrace st) {
+      error ??= e;
+      errorTrace ??= st;
+    }
+
+    await Future.wait([
+      // Each logs what of it failed.
+      for (var child in List.of(_children))
+        child.close().catchError((Object e, StackTrace st) => failed(e, st)),
+      for (var service in List.of(services.values))
+        Future.sync(service.close).then<void>(
+          (_) {},
+          onError: (Object e, StackTrace st) {
+            logger.severe('Failed to close a service', e, st);
+            failed(e, st);
+          },
+        ),
+    ]);
 
     super.close();
     viewGenerator = _noViewEngineConfigured;
@@ -306,7 +356,7 @@ class Angel extends Routable {
     startupHooks.clear();
     shutdownHooks.clear();
     responseFinalizers.clear();
-    return Future.value();
+    if (error case var e?) Error.throwWithStackTrace(e, errorTrace!);
   }
 
   @override

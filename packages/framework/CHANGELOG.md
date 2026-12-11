@@ -2,11 +2,22 @@
 
 ## 10.5.0
 
+### Breaking changes in 10.5.0
+
+* **Breaking:** The request of a response that a handler `detach`es is not closed once the handlers have run, where it was, while the handler, as a WebSocket's, could still use it: its headers, cookies and session were gone, its IP address was `127.0.0.1`, its `params` were cleared, and its `shutdownHooks` had run. A handler that detaches a response must now call `req.close()` once done with it, or the request is never closed: its `shutdownHooks` never run, and it stays in memory. `ResponseContext.isDetached` tells whether a response is detached
+
 ### New in 10.5.0
 
 * **Handler annotations:** An annotation that extends `HandlerAnnotation` adds its `handler`, a middleware built from the annotation's arguments, to the routes of the `Controller` or controller method it is on, as `angel3_auth`'s `@RequireRole('admin')` does: `@Expose(middleware:)` takes only constant handlers, so top-level functions. Before a method's handler run the middleware of the class's `@Expose`, the handlers of the class's annotations, the controller's `middleware`, the middleware of the method's `@Expose`, then the handlers of the method's annotations. They are read through the reflector
 * **Security requirements:** `SecurityRequirement` has `roles`, alternatives of roles that a request's user must have, a `forbiddenStatus` for a user without them, and a `description` of a check that roles cannot describe, so that documents of an API, such as those of `angel3_openapi`, list them
 * **Result maps of hooks:** `HookedServiceEvent.mapResult`, of a `before` event, maps the result of the method once the service gives it, or a hook that canceled the call, and before the `after` hooks run, so that a hook can filter what a method returns, as `angel3_auth`'s `restrictToOwner` does, without ending the call as `cancel` does. Maps run last-registered first. `index` accepts a mapped or canceled list of any element type, whose items must be `Data`
+
+### Fixes in 10.5.0
+
+* **Errors:** In production, an unexpected error of a request, one that is not an `AngelHttpException`, is answered with a `500` of the message `500 Internal Server Error`, where its text, as `toString` gives it, was sent to the client, and could tell what it should not know, such as a connection string or a file path. It is logged, as the exception's `error`, and development still sends its text. An `AngelHttpException` keeps its message
+* **Routes:** In production, the routes of a request are cached under a key that names its method and path apart, where they were joined, so that one of `GE` and `/Tusers`, which `X-HTTP-Method-Override` can ask for, had the key of `GET /users`: a request could cache a fallback, as a `404`, for a route, which then answered every request with it for as long as it stayed cached, or be answered by the routes of another
+* **Closing services:** `Angel.close` waits for every service's `close`, and `HookedService.close` for its inner service's, where they were called and not awaited, so that a driver's `close` completed, and the process could exit, while a service, as a database pool, was still closing, and an error of one went uncaught. They close together; if one fails, the others still close, the error is logged, and `close` fails with it once they have
+* **Mounted apps:** The startup hooks of an app that is `mount`ed, and of the apps mounted on it, run when the driver starts, and their shutdown hooks when it closes, each with its own app, where only the top-level app's ran; `Angel.close` closes them, and so their services, where they were never closed. `Angel.runStartupHooks` and `Angel.runShutdownHooks` run the hooks of an app and its mounted apps, for a server that starts and closes an app without a driver
 
 ## 10.4.0
 

@@ -311,7 +311,17 @@ abstract class ResponseContext<RawResponse>
   ///
   /// This is mostly used in situations like WebSocket handlers, where the connection should remain
   /// open indefinitely.
+  ///
+  /// The [correspondingRequest] is not closed either, once the handlers have
+  /// run: it keeps its headers, cookies, IP address and `params`, and its
+  /// `shutdownHooks` do not run, as the handler that detached it may still
+  /// use them. Call its `close` once done with it, to run them.
   FutureOr<RawResponse> detach();
+
+  /// Whether [detach] has been called, after which the framework closes
+  /// neither this response nor its request. `false` of a response that
+  /// cannot be detached so.
+  bool get isDetached => false;
 
   /// Gets or sets the content length to send back to a client.
   ///

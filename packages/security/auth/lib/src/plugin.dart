@@ -406,6 +406,27 @@ class AngelAuth<User> {
     return null;
   }
 
+  /// Makes the JWT of [req] not count: a later resolution of its user, as by
+  /// the checks and hooks of this instance, finds none, and is a `401`, as
+  /// of a request without a JWT. Of a request that has a user already, as
+  /// of a login, it changes nothing.
+  ///
+  /// For a request whose JWT should not be trusted, such as the `token`
+  /// cookie of a WebSocket's upgrade request, which a browser sends to a
+  /// socket that another site opens too.
+  void ignoreRequestJwt(RequestContext req) {
+    var container = req.container;
+    if (container == null || container.has<User>()) return;
+    var none = Future<_AuthResult<User>>.error(
+      AngelHttpException.notAuthenticated(),
+    )..ignore();
+    try {
+      container.registerSingleton<Future<_AuthResult<User>>>(none);
+    } on StateError {
+      // Resolved already, as a 401, or as a user, which it then has.
+    }
+  }
+
   /// Retrieves a JWT from a request, if any was sent at all: of a `Bearer`
   /// `Authorization` header, or else of the `token` cookie, if
   /// [allowCookie], or of the `token` query parameter, if

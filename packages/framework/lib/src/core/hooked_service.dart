@@ -82,7 +82,8 @@ class HookedService<Id, Data, T extends Service<Id, Data>>
     }
   }
 
-  /// Closes any open [StreamController]s on this instance. **Internal use only**.
+  /// Closes the streams of the hooks, then [inner], and completes once it
+  /// is closed, or fails as it does.
   @override
   Future close() {
     for (var c in _ctrl) {
@@ -100,8 +101,7 @@ class HookedService<Id, Data, T extends Service<Id, Data>>
     afterModified._close();
     afterUpdated._close();
     afterRemoved._close();
-    inner.close();
-    return Future.value();
+    return Future.sync(inner.close);
   }
 
   /// Adds hooks to this instance.
