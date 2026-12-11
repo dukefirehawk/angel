@@ -47,7 +47,9 @@ final class SecurityRequirement {
 
   /// The roles a request's user must have, as alternatives: the user must
   /// have every role of at least one of them. The default, one empty
-  /// alternative, requires none.
+  /// alternative, requires none, as does an empty list, which documents of
+  /// an API, such as those of `angel3_openapi`, list as the default: a
+  /// requirement that no user meets is not one of roles.
   ///
   /// `[['admin']]` requires `admin`, `[['analyst'], ['admin']]` either, and
   /// `[['a', 'b']]` both. OpenAPI 3.1 lists them in each operation's

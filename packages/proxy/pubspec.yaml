@@ -1,5 +1,5 @@
 name: angel3_proxy
-version: 10.1.0
+version: 10.1.1
 description: Angel middleware to forward requests to another server (i.e. pub serve).
 homepage: https://angel3-framework.web.app/
 repository: https://github.com/dart-backend/angel/

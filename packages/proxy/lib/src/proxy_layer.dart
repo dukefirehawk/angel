@@ -98,6 +98,38 @@ class Proxy {
     return servePath(path, req, res);
   }
 
+  /// Upgrades [rawRequest] to a WebSocket, and pipes it and [remote] into
+  /// each other until both are closed. The response of [req] is detached, so
+  /// [req] is closed then, which runs its `shutdownHooks`, or once the upgrade
+  /// fails.
+  Future<void> _pipeWebSockets(
+    HttpRequest rawRequest,
+    WebSocket remote,
+    RequestContext req,
+  ) async {
+    WebSocket local;
+    try {
+      local = await WebSocketTransformer.upgrade(rawRequest);
+    } catch (e, st) {
+      req.app?.logger.warning('Could not upgrade a proxied WebSocket', e, st);
+      await remote.close(WebSocketStatus.goingAway);
+      await req.close();
+      return;
+    }
+
+    unawaited(
+      // Eager, so that a socket that fails closes the other, whose pipe
+      // would otherwise wait for it.
+      Future.wait([local.pipe(remote), remote.pipe(local)], eagerError: true)
+          .then<void>((_) {})
+          .catchError((Object e, StackTrace st) {
+            req.app?.logger.warning('A proxied WebSocket failed', e, st);
+            return Future.wait([local.close(), remote.close()]);
+          })
+          .whenComplete(req.close),
+    );
+  }
+
   /// Proxies a request to the given path on the remote server.
   Future<bool> servePath(
     String path,
@@ -111,22 +143,37 @@ class Proxy {
     try {
       if (req is HttpRequestContext &&
           WebSocketTransformer.isUpgradeRequest(req.rawRequest!)) {
-        res.detach();
+        var rawRequest = req.rawRequest!;
         uri = uri.replace(scheme: uri.scheme == 'https' ? 'wss' : 'ws');
 
+        // The remote socket is connected before the response is detached, so
+        // that a failure is answered as any other of the proxy is.
+        WebSocket remote;
         try {
-          var local = await WebSocketTransformer.upgrade(req.rawRequest!);
-          var remote = await WebSocket.connect(uri.toString());
-
-          scheduleMicrotask(() => local.pipe(remote));
-          scheduleMicrotask(() => remote.pipe(local));
-          return false;
-        } catch (e, st) {
+          var connecting = WebSocket.connect(uri.toString());
+          if (timeout != null) connecting = connecting.timeout(timeout!);
+          remote = await connecting;
+        } on TimeoutException catch (e, st) {
+          if (recoverFromDead) return true;
           throw AngelHttpException(
-            message: 'Could not connect WebSocket',
             stackTrace: st,
+            statusCode: 504,
+            message:
+                'Connection to remote host "$uri" timed out after ${timeout!.inMilliseconds}ms.',
+          );
+        } catch (e, st) {
+          if (recoverFromDead) return true;
+          throw AngelHttpException(
+            error: e,
+            stackTrace: st,
+            statusCode: 502,
+            message: 'Could not connect WebSocket',
           );
         }
+
+        await res.detach();
+        await _pipeWebSockets(rawRequest, remote, req);
+        return false;
       }
 
       Future<http.StreamedResponse> accessRemote() async {

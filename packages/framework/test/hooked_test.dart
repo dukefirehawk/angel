@@ -267,5 +267,42 @@ void main() {
       typed.afterIndexed.listen((e) => e.mapResult((r) => r));
       await expectLater(typed.index(), throwsStateError);
     });
+
+    test('of a record that gives no record is a StateError', () async {
+      typed.beforeRead.listen((e) => e.mapResult((r) => null));
+      var id = typed.inner.items.first['id'] as String;
+      await expectLater(
+        typed.read(id),
+        throwsA(
+          isStateError.having(
+            (e) => e.message,
+            'message',
+            allOf(contains('read'), contains('notFound')),
+          ),
+        ),
+      );
+    });
+
+    test('of a record may hide it by throwing', () async {
+      typed.beforeRead.listen(
+        (e) => e.mapResult((r) => throw AngelHttpException.notFound()),
+      );
+      var id = typed.inner.items.first['id'] as String;
+      await expectLater(
+        typed.read(id),
+        throwsA(
+          isA<AngelHttpException>().having((e) => e.statusCode, 'status', 404),
+        ),
+      );
+    });
+
+    test('runs once a removed record is removed', () async {
+      typed.beforeRemoved.listen(
+        (e) => e.mapResult((r) => throw AngelHttpException.forbidden()),
+      );
+      var id = typed.inner.items.first['id'] as String;
+      await expectLater(typed.remove(id), throwsA(isA<AngelHttpException>()));
+      expect(typed.inner.items.map((i) => i['id']), isNot(contains(id)));
+    });
   });
 }

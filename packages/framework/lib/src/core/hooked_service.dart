@@ -390,7 +390,7 @@ class HookedService<Id, Data, T extends Service<Id, Data>>
                 .then((after) => _canceledResult(after));
           }
 
-          return inner.read(id, localParams).then(before._mapResult).then((
+          return inner.read(id, localParams).then(before._mapRecord).then((
             result,
           ) {
             return afterRead
@@ -446,7 +446,7 @@ class HookedService<Id, Data, T extends Service<Id, Data>>
 
           return inner
               .create(before.data as Data, localParams)
-              .then(before._mapResult)
+              .then(before._mapRecord)
               .then((result) {
                 return afterCreated
                     ._emit(
@@ -503,7 +503,7 @@ class HookedService<Id, Data, T extends Service<Id, Data>>
 
           return inner
               .modify(id, before.data as Data, localParams)
-              .then(before._mapResult)
+              .then(before._mapRecord)
               .then((result) {
                 return afterModified
                     ._emit(
@@ -561,7 +561,7 @@ class HookedService<Id, Data, T extends Service<Id, Data>>
 
           return inner
               .update(id, before.data as Data, localParams)
-              .then(before._mapResult)
+              .then(before._mapRecord)
               .then((result) {
                 return afterUpdated
                     ._emit(
@@ -615,7 +615,7 @@ class HookedService<Id, Data, T extends Service<Id, Data>>
                 .then((after) => _canceledResult(after));
           }
 
-          return inner.remove(id, localParams).then(before._mapResult).then((
+          return inner.remove(id, localParams).then(before._mapRecord).then((
             result,
           ) {
             return afterRemoved
@@ -641,8 +641,9 @@ class HookedService<Id, Data, T extends Service<Id, Data>>
     var result = after.result;
     if (result is Data) return result;
     throw StateError(
-      'A hook canceled ${after.eventName} without a result of type $Data; '
-      'pass one to cancel().',
+      'A hook canceled ${after.eventName} without a result of type $Data, '
+      'or a result map gave none; pass one to cancel(), and throw in a map '
+      'that hides a record.',
     );
   }
 
@@ -739,14 +740,22 @@ class HookedServiceEvent<Id, Data, T extends Service<Id, Data>> {
 
   /// Of a `before` event: maps the result of the method with [map], once
   /// the service gives it, or a hook that canceled the call, and before the
-  /// `after` hooks run. A hook can so filter what the method returns, as the
-  /// records of another user, without ending the call, which [cancel] does:
-  /// the hooks after it still run.
+  /// `after` hooks run, without ending the call, which [cancel] does: the
+  /// hooks after it still run.
   ///
   /// Maps run in the reverse order of their registration, the last one
   /// first, as middleware unwinds; each gets the result of the one before,
   /// and must give one of the method's type: a `Data`, or for `index` a
-  /// list of them.
+  /// list of them. Only a map of `index` can so filter what the method
+  /// returns, as the records of another user, by leaving them out of the
+  /// list. One of another method that hides its record throws, as
+  /// `AngelHttpException.notFound()`: a result of another type, as `null`, is
+  /// a [StateError].
+  ///
+  /// A map runs once the method has run: of `create`, `modify`, `update` and
+  /// `remove`, the record is written by then. To refuse the write, a hook
+  /// checks the record before the call, and throws or [cancel]s it.
+  ///
   /// One of an `after` event is a [StateError]: set [result] there instead.
   void mapResult(FutureOr<Object?> Function(Object? result) map) {
     if (isAfter) {
@@ -767,6 +776,17 @@ class HookedServiceEvent<Id, Data, T extends Service<Id, Data>> {
       result = await map(result);
     }
     return result;
+  }
+
+  /// The record [result] of a method other than `index`, mapped by the maps
+  /// of [mapResult], which must give a record of type [Data].
+  Future<Data> _mapRecord(Data result) async {
+    var mapped = await _mapResult(result);
+    if (mapped is Data) return mapped;
+    throw StateError(
+      'A result map of $eventName gave no result of type $Data; a map that '
+      'hides a record throws, as AngelHttpException.notFound().',
+    );
   }
 
   /// Resolves a service from the application.

@@ -179,6 +179,26 @@ void main() {
       expect((admin['responses'] as Map).keys, ['200', '401', '403']);
     });
 
+    test('of an empty list of roles, as of none', () {
+      app.get(
+        '/open',
+        (req, res) => {},
+        middleware: [tagged(const SecurityRequirement(bearer, roles: []))],
+      );
+      app.get(
+        '/default',
+        (req, res) => {},
+        middleware: [tagged(const SecurityRequirement(bearer))],
+      );
+      expect(operationOf('get', '/open')['security'], [
+        {'bearer': <String>[]},
+      ]);
+      expect(
+        operationOf('get', '/open')['security'],
+        operationOf('get', '/default')['security'],
+      );
+    });
+
     test('of any of several roles, one alternative each', () {
       app.get(
         '/reports',

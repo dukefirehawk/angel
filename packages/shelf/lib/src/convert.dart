@@ -41,18 +41,36 @@ Future<shelf.Request> convertRequest(
 
   var hijacked = Completer<void>();
   onHijack = (void Function(StreamChannel<List<int>> channel) hijack) async {
+    // The response is detached, so the request is closed, which runs its
+    // shutdownHooks, once the handler is done with the connection, or once
+    // the hijack fails.
+    var closing = false;
+    Future<void> closeRequest([Object? error, StackTrace? st]) {
+      if (error != null) {
+        app?.logger.warning('A hijacked shelf connection failed', error, st);
+      }
+      if (closing) return Future.value();
+      closing = true;
+      return Future.sync(req.close).catchError((Object e, StackTrace st) {
+        app?.logger.severe('Failed to close a hijacked request', e, st);
+      });
+    }
+
     try {
       var raw = await res.detach();
       if (raw is HttpResponse) {
         // As shelf_io does: the handler gets the socket, and writes the whole
-        // HTTP response itself.
+        // HTTP response itself. It is done once it closes the socket.
         var socket = await raw.detachSocket(writeHeaders: false);
+        unawaited(
+          socket.done.then((_) => closeRequest(), onError: closeRequest),
+        );
         hijack(StreamChannel(socket, socket));
         return;
       }
 
       // Other drivers have no socket to hand over: the channel writes the
-      // response body.
+      // response body, and is done once it is closed.
       var ctrl = StreamChannelController<List<int>>();
       if (req.hasParsedBody) {
         req.body!.listen(
@@ -63,7 +81,11 @@ Future<shelf.Request> convertRequest(
       } else {
         await ctrl.local.sink.close();
       }
-      scheduleMicrotask(() => ctrl.local.stream.pipe(res));
+      unawaited(
+        ctrl.local.stream
+            .pipe(res)
+            .then((_) => closeRequest(), onError: closeRequest),
+      );
       hijack(ctrl.foreign);
     } catch (e, st) {
       app?.logger.severe(
@@ -71,6 +93,7 @@ Future<shelf.Request> convertRequest(
         e,
         st,
       );
+      await closeRequest();
     } finally {
       hijacked.complete();
     }

@@ -1,5 +1,12 @@
 # Change Log
 
+## 10.1.1
+
+### Fixes in 10.1.1
+
+* **WebSockets:** The request of a proxied WebSocket is closed once both its sockets are, so that its `shutdownHooks` run, as `angel3_framework` 10.5.0 no longer closes the request of a detached response, where it was never closed, and stayed in memory
+* **WebSockets:** The remote socket of a WebSocket is connected before the response is detached, so that a remote that cannot be reached, or does not answer in `timeout`, lets the next handlers run with `recoverFromDead`, as an HTTP request does, and is otherwise a `502`, or a `504` once timed out. It was connected once the client's socket was upgraded, and a failure left that socket open, unanswered. A socket that fails closes the other
+
 ## 10.1.0
 
 ### Changes in 10.1.0

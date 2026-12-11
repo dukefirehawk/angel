@@ -1,5 +1,5 @@
 name: angel3_shelf
-version: 10.1.0
+version: 10.1.1
 description: Shelf interop with Angel3. Use this to wrap existing server code.
 homepage: https://angel3-framework.web.app/
 repository: https://github.com/dart-backend/angel/
