@@ -28,6 +28,25 @@ class Refuse extends HandlerAnnotation {
       (req, res) => throw AngelHttpException.forbidden();
 }
 
+/// Counts the reads of its [handler], by [name], and writes how many
+/// requests the handler read has had, so a test sees which routes share one.
+class Counted extends HandlerAnnotation {
+  static final reads = <String, int>{};
+
+  final String name;
+  const Counted(this.name);
+
+  @override
+  RequestHandler get handler {
+    reads.update(name, (n) => n + 1, ifAbsent: () => 1);
+    var requests = 0;
+    return (req, res) {
+      res.write('$name:${++requests},');
+      return true;
+    };
+  }
+}
+
 bool exposed(RequestContext req, ResponseContext res) {
   res.write('class-expose,');
   return true;
@@ -120,6 +139,24 @@ class RefusedChildController extends RefusingBaseController {
   String method() => 'method';
 }
 
+/// A class annotation, read once, of every route; a method's, of its own.
+@Expose('/counted')
+@Counted('class')
+class CountedController extends Controller {
+  @override
+  void configureRoutes(Routable routable) {
+    routable.get('/manual', (req, res) => 'manual');
+  }
+
+  @Expose('/a')
+  @Counted('a')
+  String a() => 'a';
+
+  @Expose('/b')
+  @Counted('b')
+  String b() => 'b';
+}
+
 void main() {
   late Angel app;
 
@@ -175,6 +212,17 @@ void main() {
     test('runs before the handlers of configureRoutes', () async {
       expect(await get('/configured/manual'), (200, 'class,"manual"'));
       expect(await get('/configured/method'), (200, 'class,"method"'));
+    });
+
+    test('is read once, and its handler shared by every route, where a '
+        'method\'s is read for its own', () async {
+      Counted.reads.clear();
+      await app.mountController<CountedController>();
+      expect(Counted.reads, {'class': 1, 'a': 1, 'b': 1});
+      expect(await get('/counted/a'), (200, 'class:1,a:1,"a"'));
+      expect(await get('/counted/b'), (200, 'class:2,b:1,"b"'));
+      expect(await get('/counted/manual'), (200, 'class:3,"manual"'));
+      expect(await get('/counted/a'), (200, 'class:4,a:2,"a"'));
     });
 
     test('of a superclass applies, before the class\'s, once', () async {

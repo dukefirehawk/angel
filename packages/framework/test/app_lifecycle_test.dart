@@ -34,7 +34,6 @@ class _FailingWith extends Service {
   Future close() async => throw error;
 }
 
-/// A HookedService of its own close, as one that flushes a log first.
 /// A service whose close completes as [closing] does.
 class _HangingService extends Service {
   final closing = Completer<void>();
@@ -43,6 +42,7 @@ class _HangingService extends Service {
   Future close() => closing.future;
 }
 
+/// A HookedService of its own close, as one that flushes a log first.
 class _FlushingService extends HookedService {
   final List<String> flushed;
 

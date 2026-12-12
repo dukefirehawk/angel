@@ -37,7 +37,16 @@ class Middleware {
 abstract class HandlerAnnotation {
   const HandlerAnnotation();
 
-  /// The middleware this annotation adds, read once per route.
+  /// The middleware this annotation adds.
+  ///
+  /// Of a method's annotation, it is read once, for the method's route. Of a
+  /// class's, or a superclass's, it is read once per controller, as its
+  /// `configureServer` runs, and the middleware is shared by every route it
+  /// guards, of its methods and of `configureRoutes`, as `@Expose`'s
+  /// middleware and [Controller.middleware] are. A middleware that keeps
+  /// state of its own, as a counter of requests, keeps it across those
+  /// routes: one that should keep it per route keys it by the request, as its
+  /// `uri`.
   RequestHandler get handler;
 }
 
