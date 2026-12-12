@@ -1,5 +1,5 @@
 name: angel3_test
-version: 10.1.0
+version: 10.1.1
 description: Testing utility library for the Angel3 framework. Use with package:test.
 homepage: https://angel3-framework.web.app/
 repository: https://github.com/dart-backend/angel/
@@ -10,7 +10,7 @@ environment:
   sdk: '>=3.14.0 <4.0.0'
 dependencies: 
   angel3_client: ^10.0.0
-  angel3_framework: ^10.0.0
+  angel3_framework: ^10.5.0
   angel3_http_exception: ^10.0.0
   angel3_validate: ^10.0.0
   angel3_websocket: ^10.0.0

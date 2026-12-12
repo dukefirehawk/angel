@@ -386,6 +386,38 @@ void main() {
     });
   });
 
+  test('the hooks of a mounted app run, each with its own app', () async {
+    var dbs = <Db>[];
+    var configured = <Angel>[];
+    var hot = HotReloader(
+      () {
+        var db = Db()..open = false;
+        var child = Angel();
+        child.startupHooks.add((app) {
+          configured.add(app);
+          db.open = true;
+        });
+        child.shutdownHooks.add((_) => db.open = false);
+        child.get('/', (req, res) => db.open ? 'open' : 'CLOSED');
+        dbs.add(db);
+        return Angel()..mount('/child', child);
+      },
+      const [],
+      hotReload: false,
+      enableHotkeys: false,
+    );
+    addTearDown(hot.close);
+    var server = await hot.startServer('127.0.0.1', 0);
+    expect((await http.get(url(server, '/child'))).body, '"open"');
+
+    await hot.reload();
+    await Future.delayed(const Duration(milliseconds: 100));
+    expect(dbs.map((db) => db.open), [false, true]);
+    expect((await http.get(url(server, '/child'))).body, '"open"');
+    expect(configured, hasLength(2));
+    expect(configured.every((app) => app.parent != null), isTrue);
+  });
+
   group('an app whose startup hook fails', () {
     late List<Db> dbs;
 

@@ -35,10 +35,12 @@ Future<TestClient> connectTo(
     app.configuration.putIfAbsent('testMode', () => true);
   }
 
-  for (var plugin in app.startupHooks) {
+  // Of the apps mounted on it too, each with its own app, as a driver
+  // runs them.
+  if (app.startupHooks.isNotEmpty || app.children.isNotEmpty) {
     print('Load plugins');
-    await plugin(app);
   }
+  await app.runStartupHooks();
   return TestClient(
     app,
     autoDecodeGzip: autoDecodeGzip != false,
@@ -69,12 +71,19 @@ class TestClient extends client.BaseAngelClient {
     _http = AngelHttp(server, useZone: useZone);
   }
 
+  /// Closes the client, then the server as a driver does: the shutdown hooks
+  /// of it and of the apps mounted on it, then the app, even if a hook
+  /// fails, whose error is then rethrown.
   @override
   Future close() async {
     await super.close();
     await Future.wait(_services.map((s) => s.close()));
     _services.clear();
-    await server.close();
+    try {
+      await server.runShutdownHooks();
+    } finally {
+      await server.close();
+    }
   }
 
   /// Opens a WebSockets connection to the server. This will automatically bind the server

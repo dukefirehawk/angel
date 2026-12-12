@@ -87,6 +87,26 @@ void main() {
     await client.close();
   });
 
+  test('runs the hooks of the app and of those mounted on it, each with '
+      'its own app', () async {
+    var ran = <String>[];
+    var configured = <Angel>[];
+    var parent = Angel(), child = Angel();
+    for (var (name, app) in [('parent', parent), ('child', child)]) {
+      app.startupHooks.add((a) {
+        configured.add(a);
+        ran.add('$name started');
+      });
+      app.shutdownHooks.add((_) => ran.add('$name stopped'));
+    }
+    parent.mount('/child', child);
+    var mounted = await connectTo(parent, useZone: false);
+    expect(ran, unorderedEquals(['parent started', 'child started']));
+    expect(configured, unorderedEquals([same(parent), same(child)]));
+    await mounted.close();
+    expect(ran.skip(2), unorderedEquals(['parent stopped', 'child stopped']));
+  });
+
   group('matchers', () {
     group('isJson+hasStatus', () {
       test('get', () async {

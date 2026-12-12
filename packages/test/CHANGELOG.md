@@ -1,5 +1,11 @@
 # Change Log
 
+## 10.1.1
+
+### Fixes in 10.1.1
+
+* **Hooks:** `connectTo` runs the startup hooks of the app and of the apps mounted on it, at any depth, each with its own app, and `TestClient.close` their shutdown hooks before it closes the app, as an `angel3_framework` 10.5.0 driver does, which this version requires. `connectTo` ran only the app's own startup hooks, and `close` no shutdown hooks. A shutdown hook that fails fails `close`, once the app is closed
+
 ## 10.1.0
 
 ### Changes in 10.1.0
