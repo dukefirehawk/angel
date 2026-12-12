@@ -559,6 +559,19 @@ abstract class Driver<
       return res.abort(e.error ?? e, st).then((_) => req.close());
     }
 
+    // A handler that detached the response, then failed: it will not close
+    // the request, as it would once done, so it is closed here, which runs
+    // its shutdown hooks.
+    if (res.isDetached) {
+      return sendResponse(
+        request,
+        response,
+        req,
+        res,
+        ignoreFinalizers: ignoreFinalizers == true,
+      ).whenComplete(req.close);
+    }
+
     Future handleError;
 
     if (!res.isOpen) {
@@ -600,7 +613,8 @@ abstract class Driver<
         );
       }
       // Of a handler that detached the response, and may still use the
-      // request: it closes it, as ResponseContext.detach says.
+      // request: it closes it, as ResponseContext.detach says, unless it
+      // fails (see handleAngelHttpException).
       if (res.isDetached) return Future.value();
       return req.close();
     }

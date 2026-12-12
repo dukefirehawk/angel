@@ -74,4 +74,29 @@ void main() {
       await driver.close();
     }
   });
+
+  test('the request of a detached response is closed if its handler then '
+      'fails', () async {
+    var app = Angel();
+    var closed = Completer<void>();
+    app.get('/fails', (req, res) {
+      req.shutdownHooks.add(() {
+        if (!closed.isCompleted) closed.complete();
+      });
+      var io = (res as HttpResponseContext).detach();
+      io.close();
+      throw StateError('Failed after detaching.');
+    });
+    var driver = AngelHttp(app, useZone: false);
+    var server = await driver.startServer();
+    var client = HttpClient();
+    try {
+      var rq = await client.get('127.0.0.1', server.port, '/fails');
+      await (await rq.close()).drain<void>();
+      await closed.future.timeout(const Duration(seconds: 3));
+    } finally {
+      client.close();
+      await driver.close();
+    }
+  });
 }

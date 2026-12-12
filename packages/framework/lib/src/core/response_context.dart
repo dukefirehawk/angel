@@ -315,7 +315,8 @@ abstract class ResponseContext<RawResponse>
   /// The [correspondingRequest] is not closed either, once the handlers have
   /// run: it keeps its headers, cookies, IP address and `params`, and its
   /// `shutdownHooks` do not run, as the handler that detached it may still
-  /// use them. Call its `close` once done with it, to run them.
+  /// use them. Call its `close` once done with it, to run them. If the
+  /// handler fails after it detaches, the request is closed then.
   FutureOr<RawResponse> detach();
 
   /// Whether [detach] has been called, after which the framework closes

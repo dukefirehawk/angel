@@ -4,7 +4,7 @@
 
 ### Breaking changes in 10.5.0
 
-* **Breaking:** The request of a response that a handler `detach`es is not closed once the handlers have run, where it was, while the handler, as a WebSocket's, could still use it: its headers, cookies and session were gone, its IP address was `127.0.0.1`, its `params` were cleared, and its `shutdownHooks` had run. A handler that detaches a response must now call `req.close()` once done with it, or the request is never closed: its `shutdownHooks` never run, and it stays in memory. `angel3_websocket`, `angel3_proxy` and `angel3_shelf` 10.1.1 do. `ResponseContext.isDetached` tells whether a response is detached
+* **Breaking:** The request of a response that a handler `detach`es is not closed once the handlers have run, where it was, while the handler, as a WebSocket's, could still use it: its headers, cookies and session were gone, its IP address was `127.0.0.1`, its `params` were cleared, and its `shutdownHooks` had run. A handler that detaches a response must now call `req.close()` once done with it, or the request is never closed: its `shutdownHooks` never run, and it stays in memory. If the handler fails after it detaches, as a WebSocket's whose upgrade fails, the request is closed then, as the handler will not. `angel3_websocket`, `angel3_proxy` and `angel3_shelf` 10.1.1 do. `ResponseContext.isDetached` tells whether a response is detached
 
 ### New in 10.5.0
 
