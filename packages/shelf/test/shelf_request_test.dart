@@ -77,6 +77,26 @@ void main() {
     expect(json.decode(await response.readAsString()), {'hello': 'bob'});
   });
 
+  test('the request of a detached response stays open, until its handler '
+      'closes it', () async {
+    var app = Angel();
+    var hooks = <String>[];
+    late RequestContext detachedRequest;
+    app.get('/rooms/:room', (req, res) async {
+      detachedRequest = req;
+      req.shutdownHooks.add(() => hooks.add('ran'));
+      await res.detach();
+      return false;
+    });
+    await AngelShelf(
+      app,
+    ).handler(shelf.Request('GET', Uri.parse('http://localhost/rooms/lobby')));
+    expect(hooks, isEmpty);
+    expect(detachedRequest.params['room'], 'lobby');
+    await detachedRequest.close();
+    expect(hooks, ['ran']);
+  });
+
   test('a valid content-length is kept', () {
     var rq = request({'content-length': '5', 'x-foo': 'bar'});
     expect(rq.framingError, isNull);

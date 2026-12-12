@@ -272,21 +272,63 @@ class Angel extends Routable {
     return walk(this);
   }
 
-  /// Runs the [startupHooks] of this app and of the apps [mount]ed on it, at
-  /// any depth, all at once, each with its own app, as a driver does before
-  /// it serves. Fails with the first error, once all are done.
-  Future<void> runStartupHooks() => Future.wait([
-    for (var app in _withMounted)
-      for (var hook in app.startupHooks) app.configure(hook),
-  ]);
+  /// Runs the [startupHooks] of this app and of the apps mounted on it (see
+  /// [children]), at any depth, all at once, each with its own app, as a
+  /// driver does before it serves. Fails with the first error, once all are
+  /// done.
+  ///
+  /// Each app counts the starts it is in, as of a driver of its own and of
+  /// the apps it is mounted on: its hooks run on the first, and a later one
+  /// waits for them, so that an app served several ways starts once.
+  /// [runShutdownHooks] and [close] then stop it once the last is done.
+  ///
+  /// An app that a hook mounts, before or after it awaits, is started once
+  /// the hooks are done, and so on, until no app is left unstarted.
+  Future<void> runStartupHooks() async {
+    var started = Set<Angel>.identity();
+    while (true) {
+      var fresh = [
+        for (var app in _withMounted)
+          if (started.add(app)) app,
+      ];
+      if (fresh.isEmpty) return;
+      await Future.wait([for (var app in fresh) app._start()]);
+    }
+  }
 
-  /// Runs the [shutdownHooks] of this app and of the apps [mount]ed on it,
-  /// at any depth, all at once, each with its own app, as a driver does
-  /// before it [close]s it. Fails with the first error, once all are done.
-  Future<void> runShutdownHooks() => Future.wait([
+  /// The starts this app is in, that [close] has not ended.
+  int _starts = 0;
+
+  /// The run of the startup hooks, of the first start.
+  Future<void>? _started;
+
+  Future<void> _start() {
+    if (_starts++ > 0) return _started ?? Future.value();
+    return _started = Future.wait([
+      for (var hook in List.of(startupHooks)) configure(hook),
+    ]);
+  }
+
+  /// Whether a stop of this app ends its last start, or it was never
+  /// started: then its shutdown hooks run, and [close] closes it.
+  bool get _stopsLast => _starts <= 1;
+
+  /// Runs the [shutdownHooks] of this app and of the apps mounted on it (see
+  /// [children]), at any depth, all at once, each with its own app, as a
+  /// driver does before it [close]s it: of those whose last start this ends
+  /// (see [runStartupHooks]), or that were never started. Fails with the
+  /// first error, once all are done; with [onError], each error is given to
+  /// it instead.
+  Future<void> runShutdownHooks({
+    void Function(Object error, StackTrace stackTrace)? onError,
+  }) => Future.wait([
     for (var app in _withMounted)
-      for (var hook in app.shutdownHooks) app.configure(hook),
-  ]);
+      if (app._stopsLast)
+        for (var hook in List.of(app.shutdownHooks))
+          onError == null
+              ? app.configure(hook)
+              : app.configure(hook).then<void>((_) {}, onError: onError),
+  ]).then((_) {});
 
   /// Run once per response, before it is sent.
   ///
@@ -404,12 +446,27 @@ class Angel extends Routable {
   /// An app, and a service, closes once in a call, though it is mounted, or
   /// used, at several paths or by several apps, and its failure is logged
   /// once.
+  ///
+  /// An app that another start still uses (see [runStartupHooks]), as one
+  /// mounted on another app that serves, or served by a driver of its own, is
+  /// not closed: the start this ends is, and it is closed once the last is.
   @override
   Future<void> close() => _closeIn(_CloseRun());
 
   Future<void> _closeIn(_CloseRun run) async {
     // Once in a run, as of an app mounted on several apps, or on itself.
     if (!run.apps.add(this)) return;
+
+    // Of an app another start still uses, as a driver of its own or another
+    // app it is mounted on: its start is ended, and it is left open, but the
+    // apps mounted on it are stopped as it would stop them.
+    if (!_stopsLast) {
+      _starts--;
+      await Future.wait([for (var child in _childApps()) child._closeIn(run)]);
+      return;
+    }
+    _starts = 0;
+    _started = null;
 
     Object? error;
     StackTrace? errorTrace;

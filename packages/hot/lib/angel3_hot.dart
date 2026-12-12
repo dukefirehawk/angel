@@ -784,45 +784,24 @@ class HotReloader {
   Future<void> _closeApp(Angel app, String what) async {
     try {
       // The app's close clears its hooks, which have all started by then.
-      await Future.wait([
-        for (var each in _withMounted(app))
-          for (var hook in each.shutdownHooks)
-            each
-                .configure(hook)
-                .then<void>(
-                  (_) {},
-                  onError: (Object e, StackTrace st) =>
-                      _logWarning('A shutdown hook of $what failed.', e, st),
-                ),
-      ]).timeout(
-        shutdownGracePeriod,
-        onTimeout: () {
-          _logWarning(
-            'The shutdown hooks of $what were not done after '
-            '$shutdownGracePeriod; it is closed anyway.',
+      await app
+          .runShutdownHooks(
+            onError: (e, st) =>
+                _logWarning('A shutdown hook of $what failed.', e, st),
+          )
+          .timeout(
+            shutdownGracePeriod,
+            onTimeout: () {
+              _logWarning(
+                'The shutdown hooks of $what were not done after '
+                '$shutdownGracePeriod; it is closed anyway.',
+              );
+            },
           );
-          return const [];
-        },
-      );
       await app.close();
     } catch (e, st) {
       _logWarning('Could not close $what.', e, st);
     }
-  }
-
-  /// [app], and the apps mounted on it, at any depth, each once, as
-  /// `Angel.runShutdownHooks` runs the hooks of.
-  static List<Angel> _withMounted(Angel app) {
-    var apps = <Angel>[];
-    var seen = Set<Angel>.identity();
-    void walk(Angel each) {
-      if (!seen.add(each)) return;
-      apps.add(each);
-      each.children.forEach(walk);
-    }
-
-    walk(app);
-    return apps;
   }
 
   /// Clears the listeners of [app]'s logger, if they are its own: those of

@@ -356,6 +356,25 @@ void main() {
       expect(grouped.findProperty('db_url'), 'postgres://db');
     });
 
+    test('mounted by a startup hook, after it awaits, is started, as is one '
+        'that it mounts', () async {
+      var admin = Angel(), reports = Angel();
+      admin.startupHooks.add((a) async {
+        hooks.add('admin started');
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        a.mount('/reports', reports);
+      });
+      reports.startupHooks.add((_) => hooks.add('reports started'));
+      app.startupHooks.add((a) async {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        a.mount('/admin', admin);
+      });
+      await app.runStartupHooks();
+      expect(hooks, containsAllInOrder(['admin started', 'reports started']));
+      expect(hooks.where((h) => h == 'admin started'), hasLength(1));
+      expect(hooks.where((h) => h == 'reports started'), hasLength(1));
+    });
+
     test('runs each hook with its own app', () async {
       var configured = <Angel>[];
       child.startupHooks
@@ -363,6 +382,89 @@ void main() {
         ..add(configured.add);
       await app.runStartupHooks();
       expect(configured, [same(child)]);
+    });
+  });
+
+  group('a shared app', () {
+    late Angel api, other;
+    late _PoolService pool;
+    late List<String> hooks;
+
+    setUp(() {
+      hooks = [];
+      pool = _PoolService();
+      api = Angel(logger: app.logger)..use('/pool', pool);
+      api.startupHooks.add((_) => hooks.add('started'));
+      api.shutdownHooks.add((_) => hooks.add('stopped'));
+      other = Angel(logger: app.logger);
+    });
+
+    test('mounted on two served apps starts once, and is closed with the '
+        'last', () async {
+      app.mount('/api', api);
+      other.mount('/api', api);
+      var first = AngelHttp(app), second = AngelHttp(other);
+      await first.startServer();
+      await second.startServer();
+      expect(hooks, ['started']);
+
+      await first.close();
+      expect(hooks, ['started']);
+      expect(pool.closes, 0);
+      expect(api.services, isNotEmpty);
+
+      await second.close();
+      expect(hooks, ['started', 'stopped']);
+      expect(pool.closes, 1);
+    });
+
+    test('mounted, and served by its own driver, starts once, and is closed '
+        'with the last', () async {
+      app.mount('/api', api);
+      var parent = AngelHttp(app), own = AngelHttp(api);
+      await own.startServer();
+      await parent.startServer();
+      expect(hooks, ['started']);
+
+      await own.close();
+      expect(pool.closes, 0);
+      await parent.close();
+      expect(hooks, ['started', 'stopped']);
+      expect(pool.closes, 1);
+    });
+
+    test('has the apps mounted on it closed with its last start', () async {
+      var dbPool = _PoolService();
+      var db = Angel(logger: app.logger)..use('/pool', dbPool);
+      api.mount('/db', db);
+      app.mount('/api', api);
+      other.mount('/api', api);
+      var first = AngelHttp(app), second = AngelHttp(other);
+      await first.startServer();
+      await second.startServer();
+      await first.close();
+      expect(dbPool.closes, 0);
+      await second.close();
+      expect(dbPool.closes, 1);
+    });
+
+    test('started twice at once runs its hooks once, and both wait for '
+        'them', () async {
+      var done = false;
+      api.startupHooks
+        ..clear()
+        ..add((_) async {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          done = true;
+          hooks.add('started');
+        });
+      app.mount('/api', api);
+      other.mount('/api', api);
+      var both = [app.runStartupHooks(), other.runStartupHooks()];
+      await both[1];
+      expect(done, isTrue);
+      await both[0];
+      expect(hooks, ['started']);
     });
   });
 }

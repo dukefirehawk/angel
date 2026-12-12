@@ -139,6 +139,9 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   bool get isOpen => _isOpen && !_isDetached;
 
   @override
+  bool get isDetached => _isDetached;
+
+  @override
   void useBuffer() {}
 
   @override

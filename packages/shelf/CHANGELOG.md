@@ -4,6 +4,7 @@
 
 ### Fixes in 10.1.1
 
+* **Detached responses:** `ShelfResponseContext.isDetached` tells that the response is detached, so that the `AngelShelf` driver leaves the request of a detached response open, as `angel3_framework` 10.5.0 does for its own drivers, for the handler to close. It closed it once the handlers had run, while the handler, as of a hijack, still used it
 * **Hijacking:** The request of a hijacked shelf request is closed once the handler closes the connection, or once the hijack fails, so that its `shutdownHooks` run, as `angel3_framework` 10.5.0 no longer closes the request of a detached response, where it was never closed, and stayed in memory
 
 ## 10.1.0
