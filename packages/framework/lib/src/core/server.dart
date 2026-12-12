@@ -295,6 +295,10 @@ class Angel extends Routable {
   /// again, as a retry once what a hook needs is ready: each app this call
   /// started is counted down, and one of no start left forgets its hooks'
   /// run. What the hooks that did not fail opened is not closed.
+  ///
+  /// An app that a stop or a [close] is closing, or has closed, is not
+  /// started again: the start fails with a [StateError], as its services and
+  /// hooks are, or are about to be, gone. Make a new app to serve it again.
   Future<void> runStartupHooks() async {
     var started = Set<Angel>.identity();
     try {
@@ -328,7 +332,28 @@ class Angel extends Routable {
   /// The run of the startup hooks, of the first start.
   Future<void>? _started;
 
+  /// Whether a stop or a [close] closes this app, or has closed it: then it
+  /// does not start again.
+  bool _closing = false;
+
+  /// Ends this app's starts, as its last stop does, and marks it closing.
+  void _endStarts() {
+    _starts = 0;
+    _started = null;
+    _closing = true;
+  }
+
   Future<void> _start() {
+    // A future, not a throw, so that the other apps of the start are started,
+    // and undone, as for a hook that fails.
+    if (_closing) {
+      return Future.error(
+        StateError(
+          'The app is being closed, or was closed, and cannot be started '
+          'again: make a new app to serve it again',
+        ),
+      );
+    }
     if (_starts++ > 0) return _started ?? Future.value();
     return _started = Future.wait([
       for (var hook in List.of(startupHooks)) configure(hook),
@@ -492,7 +517,8 @@ class Angel extends Routable {
   /// first error is rethrown once the apps are closed, and an error of
   /// closing them then is logged. The hooks are waited for for at most
   /// [hooksTimeout], if given, after which [onHooksTimeout] is called and the
-  /// apps are closed anyway.
+  /// apps are closed anyway: a hook that fails then is given to [onError], or
+  /// without it logged, with its app's logger, and not rethrown.
   Future<void> stop({
     void Function(Object error, StackTrace stackTrace)? onError,
     Duration? hooksTimeout,
@@ -504,8 +530,7 @@ class Angel extends Routable {
     void countDown(Angel app) {
       if (!seen.add(app)) return;
       if (app._stopsLast) {
-        app._starts = 0;
-        app._started = null;
+        app._endStarts();
         stopping.add(app);
       } else {
         app._starts--;
@@ -517,6 +542,9 @@ class Angel extends Routable {
 
     Object? hookError;
     StackTrace? hookTrace;
+    // Once the hooks are no longer waited for, a failure is logged, not
+    // rethrown, however long the apps then take to close.
+    var timedOut = false;
     Future<void> hooks = Future.wait([
       for (var app in stopping)
         for (var hook in List.of(app.shutdownHooks))
@@ -526,6 +554,13 @@ class Angel extends Routable {
                 (_) {},
                 onError: (Object e, StackTrace st) {
                   if (onError != null) return onError(e, st);
+                  if (timedOut) {
+                    return app.logger.severe(
+                      'A shutdown hook failed, after the time limit',
+                      e,
+                      st,
+                    );
+                  }
                   hookError ??= e;
                   hookTrace ??= st;
                 },
@@ -534,7 +569,10 @@ class Angel extends Routable {
     if (hooksTimeout != null) {
       hooks = hooks.timeout(
         hooksTimeout,
-        onTimeout: () => onHooksTimeout?.call(),
+        onTimeout: () {
+          timedOut = true;
+          onHooksTimeout?.call();
+        },
       );
     }
     await hooks;
@@ -576,8 +614,7 @@ class Angel extends Routable {
       await Future.wait([for (var child in _childApps()) child._closeIn(run)]);
       return;
     }
-    _starts = 0;
-    _started = null;
+    _endStarts();
 
     Object? error;
     StackTrace? errorTrace;

@@ -213,6 +213,49 @@ void main() {
       expect(childPool.closes, 1);
     });
 
+    group('with a time limit on the shutdown hooks', () {
+      var limit = const Duration(milliseconds: 20);
+      late List<String> timedOut;
+      setUp(() => timedOut = []);
+      Future<void> stop() => app.stop(
+        hooksTimeout: limit,
+        onHooksTimeout: () => timedOut.add('timed out'),
+      );
+      Iterable<String> failures() => logged
+          .where((r) => r.message.contains('after the time limit'))
+          .map((r) => '${r.error}');
+
+      test('logs a hook that fails after it, once stopped', () async {
+        var failed = Completer<void>();
+        app.shutdownHooks.add((_) => failed.future);
+        await stop();
+        expect(timedOut, ['timed out']);
+        failed.completeError(ArgumentError('hook failed late'));
+        await Future<void>.delayed(Duration.zero);
+        expect(failures(), [contains('hook failed late')]);
+      });
+
+      test('logs, and does not rethrow, a hook that fails after it, while the '
+          'app closes', () async {
+        var pool = _PoolService();
+        app
+          ..use('/pool', pool)
+          ..shutdownHooks.add((_) async {
+            await Future<void>.delayed(limit * 2);
+            throw ArgumentError('hook failed late');
+          });
+        await stop();
+        expect(pool.closed, isTrue);
+        expect(failures(), [contains('hook failed late')]);
+      });
+
+      test('rethrows a hook that fails within it', () async {
+        app.shutdownHooks.add((_) => throw ArgumentError('hook failed'));
+        await expectLater(stop(), throwsArgumentError);
+        expect(failures(), isEmpty);
+      });
+    });
+
     test('fails as a shutdown hook that fails, and logs a failure to close '
         'the app then', () async {
       app
@@ -553,6 +596,30 @@ void main() {
       await driver.close();
       expect(hooks.last, 'stopped');
       expect(pool.closes, 1);
+    });
+
+    test('started while it is stopping fails, without running its hooks, '
+        'and is closed once', () async {
+      var stopped = Completer<void>();
+      api.shutdownHooks.add((_) => stopped.future);
+      await api.runStartupHooks();
+      var stopping = api.stop();
+      await Future<void>.delayed(Duration.zero);
+      await expectLater(api.runStartupHooks(), throwsStateError);
+
+      stopped.complete();
+      await stopping;
+      expect(hooks, ['started', 'stopped']);
+      expect(pool.closes, 1);
+    });
+
+    test('closed fails to start, and so does an app it is mounted '
+        'on', () async {
+      await api.close();
+      await expectLater(api.runStartupHooks(), throwsStateError);
+      app.mount('/api', api);
+      await expectLater(app.runStartupHooks(), throwsStateError);
+      expect(hooks, isEmpty);
     });
 
     test('started twice at once runs its hooks once, and both wait for '
