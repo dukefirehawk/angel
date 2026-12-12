@@ -889,6 +889,9 @@ class _CloseRun {
   final Map<Service, Future<void>> _services = Map.identity();
   final Map<Service, Object> _failures = Map.identity();
 
+  /// The services warned about, as still closing, with those they wrap.
+  final Set<Service> _warned = Set.identity();
+
   /// Closes [service] once in the run, with its own `close`, in which a
   /// [HookedService] closes the service it wraps through the run too; a
   /// failure is logged to [logger] once, by the service that fails, and not
@@ -897,7 +900,9 @@ class _CloseRun {
   /// With [timeout], the returned future completes once it has passed, with a
   /// warning, if the service is still closing; a failure of it later is still
   /// logged. The services a [HookedService] wraps are waited for as part of
-  /// it.
+  /// it. Each app waits for its own [timeout], but a service is warned about
+  /// once in the run, as is one that a service warned about wraps, or that
+  /// wraps it: it is the same close that is left.
   Future<void> closeService(
     Service service,
     Logger logger, [
@@ -907,11 +912,27 @@ class _CloseRun {
     if (timeout == null) return closing;
     return closing.timeout(
       timeout,
-      onTimeout: () => logger.warning(
-        'A service, ${service.runtimeType}, did not close within $timeout; '
-        'it is left closing',
-      ),
+      onTimeout: () {
+        if (!_warnOnce(service)) return;
+        logger.warning(
+          'A service, ${service.runtimeType}, did not close within $timeout; '
+          'it is left closing',
+        );
+      },
     );
+  }
+
+  /// Whether [service] is the first of the services it wraps, and that wrap
+  /// it, to be warned about; it and those it wraps are then marked warned.
+  bool _warnOnce(Service service) {
+    var wrapped = [service];
+    for (Service s = service; s is HookedService;) {
+      s = s.inner;
+      wrapped.add(s);
+    }
+    if (wrapped.any(_warned.contains)) return false;
+    _warned.addAll(wrapped);
+    return true;
   }
 
   Future<void> _close(Service service, Logger logger) => _services[service] ??=

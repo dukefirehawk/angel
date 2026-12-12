@@ -131,7 +131,8 @@ abstract class ResponseContext<RawResponse>
   /// and rewrite [buffer]. Unbuffered responses run them just before headers
   /// are sent: finalizers can still change [headers], [statusCode] and
   /// [cookies], but no body has been written yet. Finalizers that need the
-  /// body should check [isBuffered]. They must not call [close].
+  /// body should check [isBuffered]. They must not call [close]. They do not
+  /// run on a [detach]ed response.
   Future<void> runFinalizers([RequestContext? request]) async {
     var req = request ?? correspondingRequest;
     var finalizers = app?.responseFinalizers;
@@ -317,6 +318,10 @@ abstract class ResponseContext<RawResponse>
   /// `shutdownHooks` do not run, as the handler that detached it may still
   /// use them. Call its `close` once done with it, to run them. If the
   /// handler fails after it detaches, the request is closed then.
+  ///
+  /// Nothing more is sent on it: the [Angel.responseFinalizers] do not run,
+  /// and the headers, status and [buffer], of a buffered response, are not
+  /// written to it, as the handler writes to it itself.
   FutureOr<RawResponse> detach();
 
   /// Whether [detach] has been called, after which the framework closes

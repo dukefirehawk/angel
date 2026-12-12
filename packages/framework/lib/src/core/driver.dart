@@ -584,6 +584,12 @@ abstract class Driver<
     ResponseContext res, {
     bool ignoreFinalizers = false,
   }) {
+    // Of a handler that detached the response, which writes and closes it:
+    // no finalizers run, and nothing is written to it. The handler closes the
+    // request too, as ResponseContext.detach says, unless it fails (see
+    // handleAngelHttpException).
+    if (res.isDetached) return Future.value();
+
     //app.logger.fine("Calling SendResponse");
     Future<void> cleanup(_) {
       if (!app.environment.isProduction && req.container!.has<Stopwatch>()) {
@@ -592,10 +598,6 @@ abstract class Driver<
           "${res.statusCode} ${req.method} ${req.uri} (${sw.elapsedMilliseconds} ms)",
         );
       }
-      // Of a handler that detached the response, and may still use the
-      // request: it closes it, as ResponseContext.detach says, unless it
-      // fails (see handleAngelHttpException).
-      if (res.isDetached) return Future.value();
       return req.close();
     }
 

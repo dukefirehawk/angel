@@ -99,4 +99,71 @@ void main() {
       await driver.close();
     }
   });
+
+  group('a buffered response that is detached', () {
+    late Angel app;
+    late AngelHttp driver;
+    late List<String> finalized;
+    late Completer<void> closed;
+
+    setUp(() {
+      app = Angel();
+      finalized = [];
+      closed = Completer<void>();
+      app.responseFinalizers.add((req, res) {
+        finalized.add('${req.uri}');
+        res.headers['x-finalized'] = 'yes';
+      });
+      app.fallback((req, res) {
+        res.useBuffer();
+        res.write('buffered, not sent');
+        return true;
+      });
+      driver = AngelHttp(app, useZone: false);
+    });
+
+    tearDown(() => driver.close());
+
+    /// Detaches the response, and writes it after the handlers have run, as
+    /// a WebSocket does, then fails with [error], if given.
+    void detaching(String path, [Object? error]) {
+      app.get(path, (req, res) {
+        req.shutdownHooks.add(closed.complete);
+        var io = (res as HttpResponseContext).detach();
+        Timer(const Duration(milliseconds: 50), () async {
+          io.write('Hey!');
+          await io.close();
+          if (error == null) await req.close();
+        });
+        if (error != null) throw error;
+        return false;
+      });
+    }
+
+    Future<HttpClientResponse> get(String path) async {
+      var server = await driver.startServer();
+      var client = HttpClient();
+      addTearDown(client.close);
+      return (await client.get('127.0.0.1', server.port, path)).close();
+    }
+
+    test('is not finalized or written to, once its handler returns', () async {
+      detaching('/returns');
+      var rs = await get('/returns');
+      expect(await rs.transform(utf8.decoder).join(), 'Hey!');
+      expect(rs.headers.value('x-finalized'), isNull);
+      expect(finalized, isEmpty);
+      await closed.future.timeout(const Duration(seconds: 3));
+    });
+
+    test('is not finalized or written to, once its handler fails, and its '
+        'request is closed', () async {
+      detaching('/fails', StateError('Failed after detaching.'));
+      var rs = await get('/fails');
+      expect(await rs.transform(utf8.decoder).join(), 'Hey!');
+      expect(rs.headers.value('x-finalized'), isNull);
+      expect(finalized, isEmpty);
+      await closed.future.timeout(const Duration(seconds: 3));
+    });
+  });
 }

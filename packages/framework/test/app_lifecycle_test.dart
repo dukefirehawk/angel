@@ -83,6 +83,51 @@ void main() {
       );
     });
 
+    group('warns once of a service that two apps use', () {
+      late _HangingService hanging;
+      late Angel api;
+
+      setUp(() {
+        hanging = _HangingService();
+        api = Angel(logger: app.logger);
+        // Each wraps it in a HookedService of its own, as use does; this one
+        // twice.
+        app.use('/pool', _FlushingService(hanging, []));
+        api.use('/pool', hanging);
+        app.mount('/api', api);
+      });
+
+      Iterable<LogRecord> warnings() =>
+          logged.where((r) => r.level == Level.WARNING);
+
+      test('as the app that wraps it waits less', () async {
+        app.serviceCloseTimeout = const Duration(milliseconds: 20);
+        api.serviceCloseTimeout = const Duration(milliseconds: 100);
+        await app.close();
+        expect(warnings().map((r) => r.message), [
+          contains('_FlushingService'),
+        ]);
+      });
+
+      test('as the app that uses it as it is waits less', () async {
+        app.serviceCloseTimeout = const Duration(milliseconds: 100);
+        api.serviceCloseTimeout = const Duration(milliseconds: 20);
+        await app.close();
+        expect(warnings().map((r) => r.message), [
+          allOf(contains('_HangingService'), isNot(contains('Flushing'))),
+        ]);
+      });
+    });
+
+    test('warns of each of two services that do not close', () async {
+      app
+        ..serviceCloseTimeout = const Duration(milliseconds: 20)
+        ..use('/a', _HangingService())
+        ..use('/b', _HangingService());
+      await app.close();
+      expect(logged.where((r) => r.level == Level.WARNING), hasLength(2));
+    });
+
     test('logs a service that fails after the time limit', () async {
       var hanging = _HangingService();
       app

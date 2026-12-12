@@ -192,9 +192,41 @@ void main() {
       expect(await typed.index(), isEmpty);
     });
 
+    test('of index gives the result maps and the after hooks an empty '
+        'list', () async {
+      var seen = <Object?>[];
+      var other = HookedService<String?, Map<String, dynamic>, MapService>(
+        MapService(),
+      );
+      other.beforeIndexed
+        ..listen(
+          (e) => e.mapResult((r) {
+            seen.add(r);
+            return [for (var item in r as List) item];
+          }),
+        )
+        ..listen((e) => e.cancel());
+      other.afterIndexed.listen((e) => seen.add(e.result));
+      expect(await other.index(), isEmpty);
+      expect(seen, [isEmpty, isEmpty]);
+      expect(seen, everyElement(isA<List>()));
+    });
+
     test('makes read fail with a StateError', () async {
       await expectLater(typed.read('1'), throwsStateError);
     });
+  });
+
+  test('a canceled index with a result that is not a list is a '
+      'StateError, before the after hooks run', () async {
+    var ran = false;
+    var other = HookedService<String?, Map<String, dynamic>, MapService>(
+      MapService(),
+    );
+    other.beforeIndexed.listen((e) => e.cancel({'not': 'a list'}));
+    other.afterIndexed.listen((e) => ran = true);
+    await expectLater(other.index(), throwsStateError);
+    expect(ran, isFalse);
   });
 
   test('a canceled index may return a list of any element type', () async {

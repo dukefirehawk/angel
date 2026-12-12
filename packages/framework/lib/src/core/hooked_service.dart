@@ -326,6 +326,9 @@ class HookedService<Id, Data, T extends Service<Id, Data>>
         )
         .then((before) async {
           if (before._canceled) {
+            // A list, of no items for no result, before the maps and the
+            // after hooks see it.
+            var canceled = _resultList(before.result);
             return afterIndexed
                 ._emit(
                   HookedServiceEvent(
@@ -335,7 +338,7 @@ class HookedService<Id, Data, T extends Service<Id, Data>>
                     inner,
                     HookedServiceEvent.indexed,
                     params: localParams,
-                    result: await before._mapResult(before.result),
+                    result: await before._mapResult(canceled),
                   ),
                 )
                 .then((after) => _resultList(after.result));
@@ -652,7 +655,9 @@ class HookedService<Id, Data, T extends Service<Id, Data>>
   }
 
   /// The result of `index`, of the service or of a hook that canceled it or
-  /// mapped its result; no result, of a canceled call, means no items.
+  /// mapped its result; no result, of a canceled call, means no items. Of a
+  /// canceled call, it is made before the result maps and the `after` hooks
+  /// see it, and again of what they give.
   List<Data> _resultList(Object? result) {
     if (result is List<Data>) return result;
     if (result == null) return <Data>[];
@@ -737,6 +742,10 @@ class HookedServiceEvent<Id, Data, T extends Service<Id, Data>> {
   ];
 
   /// Use this to end processing of an event.
+  ///
+  /// Of `index`, [result] must be a list, or none, of no items: the result
+  /// maps and the `after` hooks get it as a list, an empty one for none, and
+  /// a result of another type is a [StateError].
   void cancel([Object? result]) {
     _canceled = true;
     this.result = result ?? this.result;
