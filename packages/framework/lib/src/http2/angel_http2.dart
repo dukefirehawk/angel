@@ -284,6 +284,20 @@ class AngelHttp2
     return Future.value();
   }
 
+  /// Resets the stream, as no response can be known to be valid on it, but
+  /// one the handler closed, on which that is harmless.
+  @override
+  Future<void> endFailedDetachedResponse(
+    ServerTransportStream response,
+    Object error,
+  ) async {
+    try {
+      response.terminate();
+    } catch (_) {
+      // Already ended.
+    }
+  }
+
   @override
   Future sendResponse(
     Socket request,

@@ -217,6 +217,19 @@ abstract class Driver<
 
   Future closeResponse(Response response);
 
+  /// Ends the raw [response] of a handler that [ResponseContext.detach]ed it,
+  /// then failed with [error], so that the client is not left waiting for a
+  /// response the handler will not finish: one with nothing sent is answered
+  /// with a `500`, and one partly sent is aborted. One the handler closed, or
+  /// whose connection it took, as a WebSocket upgrade does, is left as it
+  /// is. It must not throw.
+  ///
+  /// The default does nothing; [AngelHttp] and [AngelHttp2] end theirs.
+  Future<void> endFailedDetachedResponse(
+    Response response,
+    Object error,
+  ) async {}
+
   Stream<Response> createResponseStreamFromRawRequest(Request request);
 
   /// Like [handleRawRequest], but never fails: errors that happen outside the
@@ -539,16 +552,14 @@ abstract class Driver<
       return res.abort(e.error ?? e, st).then((_) => req.close());
     }
 
-    // A handler that detached the response, then failed: it will not close
-    // the request, as it would once done, so it is closed here, which runs
-    // its shutdown hooks.
+    // A handler that detached the response, then failed: it will not finish
+    // the response, nor close the request, as it would once done, so the
+    // driver ends the one, as far as it can, and the other is closed here,
+    // which runs its shutdown hooks.
     if (res.isDetached) {
-      return sendResponse(
-        request,
+      return endFailedDetachedResponse(
         response,
-        req,
-        res,
-        ignoreFinalizers: ignoreFinalizers == true,
+        e.error ?? e,
       ).whenComplete(req.close);
     }
 

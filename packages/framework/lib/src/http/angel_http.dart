@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io'
     show
+        ContentType,
         Cookie,
         HttpRequest,
         HttpResponse,
         HttpException,
         HttpServer,
+        HttpStatus,
         Platform,
         SecurityContext;
 
@@ -14,6 +16,7 @@ import 'package:angel3_framework/angel3_framework.dart';
 import 'package:angel3_route/string_util.dart';
 import 'package:path/path.dart' as p;
 
+import '../core/abort.dart';
 import '../core/core.dart';
 import 'bind_secure.dart';
 import 'connections.dart';
@@ -215,6 +218,34 @@ class AngelHttp
 
   @override
   Future closeResponse(HttpResponse response) => response.close();
+
+  /// `dart:io` refuses a status code once the headers are sent, and an error
+  /// once the response is closed or its socket detached: each says what the
+  /// handler did with the response.
+  @override
+  Future<void> endFailedDetachedResponse(
+    HttpResponse response,
+    Object error,
+  ) async {
+    try {
+      response
+        ..statusCode = HttpStatus.internalServerError
+        ..headers.contentType = ContentType.text
+        ..write('500 Internal Server Error');
+      await response.close();
+      return;
+    } on StateError {
+      // The headers are sent.
+    } catch (_) {
+      return;
+    }
+    try {
+      response.addError(abortErrorOf(error));
+      await response.done.then((_) {}, onError: (_) {});
+    } catch (_) {
+      // Closed, or its socket taken.
+    }
+  }
 
   @override
   Future<HttpRequestContext> createRequestContext(

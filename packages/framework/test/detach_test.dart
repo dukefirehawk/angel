@@ -125,17 +125,21 @@ void main() {
     tearDown(() => driver.close());
 
     /// Detaches the response, and writes it after the handlers have run, as
-    /// a WebSocket does, then fails with [error], if given.
+    /// a WebSocket does; with [error], writes it, then fails with it.
     void detaching(String path, [Object? error]) {
-      app.get(path, (req, res) {
+      app.get(path, (req, res) async {
         req.shutdownHooks.add(closed.complete);
         var io = (res as HttpResponseContext).detach();
+        if (error != null) {
+          io.write('Hey!');
+          await io.close();
+          throw error;
+        }
         Timer(const Duration(milliseconds: 50), () async {
           io.write('Hey!');
           await io.close();
-          if (error == null) await req.close();
+          await req.close();
         });
-        if (error != null) throw error;
         return false;
       });
     }
@@ -164,6 +168,69 @@ void main() {
       expect(rs.headers.value('x-finalized'), isNull);
       expect(finalized, isEmpty);
       await closed.future.timeout(const Duration(seconds: 3));
+    });
+  });
+
+  group('a response detached by a handler that then fails', () {
+    late Angel app;
+    late AngelHttp driver;
+    late HttpClient client;
+
+    setUp(() {
+      app = Angel();
+      driver = AngelHttp(app, useZone: false);
+      client = HttpClient();
+    });
+
+    tearDown(() async {
+      client.close(force: true);
+      await driver.close();
+    });
+
+    Future<HttpClientResponse> get(String path) async {
+      var server = await driver.startServer();
+      return (await client.get('127.0.0.1', server.port, path)).close();
+    }
+
+    test('is answered with a 500, of nothing sent', () async {
+      app.get('/nothing', (req, res) {
+        (res as HttpResponseContext).detach();
+        throw StateError('Failed before writing.');
+      });
+      var rs = await get('/nothing').timeout(const Duration(seconds: 3));
+      expect(rs.statusCode, 500);
+      expect(
+        await rs.transform(utf8.decoder).join(),
+        '500 Internal Server Error',
+      );
+    });
+
+    test('is aborted, partly sent', () async {
+      app.get('/partial', (req, res) async {
+        var io = (res as HttpResponseContext).detach();
+        // Chunked, so that a close would end it as if complete.
+        io.write('part');
+        await io.flush();
+        throw StateError('Failed while writing.');
+      });
+      var rs = await get('/partial').timeout(const Duration(seconds: 3));
+      expect(rs.statusCode, 200);
+      await expectLater(
+        rs.transform(utf8.decoder).join().timeout(const Duration(seconds: 3)),
+        throwsA(isA<HttpException>()),
+      );
+    });
+
+    test('is left as it is, once closed', () async {
+      app.get('/closed', (req, res) async {
+        var io = (res as HttpResponseContext).detach();
+        io.write('done');
+        await io.close();
+        throw StateError('Failed after closing.');
+      });
+      var rs = await get('/closed').timeout(const Duration(seconds: 3));
+      expect(rs.statusCode, 200);
+      expect(await rs.transform(utf8.decoder).join(), 'done');
     });
   });
 }

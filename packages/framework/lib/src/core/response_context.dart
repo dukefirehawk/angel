@@ -321,7 +321,11 @@ abstract class ResponseContext<RawResponse>
   ///
   /// Nothing more is sent on it: the [Angel.responseFinalizers] do not run,
   /// and the headers, status and [buffer], of a buffered response, are not
-  /// written to it, as the handler writes to it itself.
+  /// written to it, as the handler writes to it itself. But if the handler
+  /// fails, as it will not finish it, the driver ends it as far as it can:
+  /// `AngelHttp` answers one with nothing sent with a `500`, and aborts one
+  /// partly sent, and `AngelHttp2` resets the stream (see
+  /// `Driver.endFailedDetachedResponse`).
   FutureOr<RawResponse> detach();
 
   /// Whether [detach] has been called, after which the framework closes
