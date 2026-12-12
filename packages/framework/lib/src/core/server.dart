@@ -179,7 +179,20 @@ class Angel extends Routable {
 
   /// The apps of [children], found by walking the links of the routers
   /// mounted on this one, as they are now.
+  ///
+  /// An app found without a [parent], as one mounted through a router of the
+  /// user's own after that was mounted on this app, gets this one.
   List<Angel> _childApps() {
+    var apps = _appsLinkedFrom(this);
+    for (var app in apps) {
+      app._parent ??= this;
+    }
+    return apps;
+  }
+
+  /// The apps linked from [router], through the routers between that are not
+  /// apps, each once, in the order they are linked; not this app.
+  List<Angel> _appsLinkedFrom(Router<RequestHandler> router) {
     var apps = <Angel>[];
     var seenApps = Set<Angel>.identity()..add(this);
     var seenRouters = Set<Router<RequestHandler>>.identity()..add(this);
@@ -194,7 +207,7 @@ class Angel extends Routable {
       }
     }
 
-    walk(this);
+    walk(router);
     return apps;
   }
 
@@ -208,7 +221,12 @@ class Angel extends Routable {
   /// By default, it is automatically inferred.
   final AngelEnvironment environment;
 
-  /// Returns the parent instance of this application, if any.
+  /// The app this one is mounted on, if any, whose configuration
+  /// [findProperty] reads: set by [mount], by the routers of [chain] and
+  /// `group`, and as a router of the user's own that this app is mounted on
+  /// is mounted on that app. One mounted on such a router after the router
+  /// is mounted gets it once that app's [children] are found, as when it
+  /// starts. Of an app mounted on several, the last.
   Angel? get parent => _parent;
 
   /// Outputs diagnostics and debug messages.
@@ -321,7 +339,15 @@ class Angel extends Routable {
       );
     }
 
-    if (router is Angel) router._parent = this;
+    if (router is Angel) {
+      router._parent = this;
+    } else {
+      // Of the apps already mounted on a router of the user's own, as it is
+      // mounted; those mounted on it later get this app from [children].
+      for (var app in _appsLinkedFrom(router)) {
+        app._parent = this;
+      }
+    }
 
     return super.mount(path.toString(), router);
   }

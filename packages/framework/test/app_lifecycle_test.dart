@@ -319,6 +319,34 @@ void main() {
       expect(grandchild.parent, same(child));
     });
 
+    test('through a router of its own has as its parent the app the router '
+        'is mounted on', () async {
+      var before = Angel(), after = Angel(), nested = Angel();
+      var router = Routable(), inner = Routable();
+      router.mount('/before', before);
+      inner.mount('/nested', nested);
+      router.mount('/inner', inner);
+      app.mount('/v1', router);
+      expect(before.parent, same(app));
+      expect(nested.parent, same(app));
+
+      // Mounted on the router once it is mounted: given by the walk.
+      router.mount('/after', after);
+      expect(after.parent, isNull);
+      await app.runStartupHooks();
+      expect(after.parent, same(app));
+    });
+
+    test('keeps the parent its mount gave it, though another app finds it', () {
+      var router = Routable();
+      router.mount('/child', child);
+      var other = Angel()..mount('/v1', router);
+      app.mount('/again', child);
+      expect(child.parent, same(app));
+      expect(other.children, [same(child)]);
+      expect(child.parent, same(app));
+    });
+
     test('of a parent finds its properties, however mounted', () {
       var chained = Angel(), grouped = Angel();
       app.configuration['db_url'] = 'postgres://db';
