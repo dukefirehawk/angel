@@ -8,14 +8,40 @@ import 'package:test/test.dart';
 class _PoolService extends Service {
   final bool fails;
   bool closed = false;
+  int closes = 0;
 
   _PoolService({this.fails = false});
 
   @override
   Future close() async {
+    closes++;
     await Future<void>.delayed(const Duration(milliseconds: 50));
     if (fails) throw StateError('Could not close the pool.');
     closed = true;
+  }
+}
+
+/// A service that fails to close with [error], as one of a shared pool
+/// that rethrows the error it closed with.
+class _FailingWith extends Service {
+  final Object error;
+
+  _FailingWith(this.error);
+
+  @override
+  Future close() async => throw error;
+}
+
+/// A HookedService of its own close, as one that flushes a log first.
+class _FlushingService extends HookedService {
+  final List<String> flushed;
+
+  _FlushingService(super.inner, this.flushed);
+
+  @override
+  Future close() async {
+    flushed.add('flushed');
+    return super.close();
   }
 }
 
@@ -52,6 +78,101 @@ void main() {
       expect(
         logged.map((r) => '${r.message}: ${r.error}'),
         contains(contains('Could not close the pool.')),
+      );
+    });
+
+    test('closes a service used at several paths once', () async {
+      var pool = _PoolService();
+      app
+        ..use('/a', pool)
+        ..use('/b', pool);
+      await app.close();
+      expect(pool.closes, 1);
+    });
+
+    test('closes its services once, though closed again', () async {
+      var pool = _PoolService();
+      app.use('/pool', pool);
+      await app.close();
+      await app.close();
+      expect(pool.closes, 1);
+    });
+
+    test('runs the close of a HookedService of its own, and closes the '
+        'service it wraps once', () async {
+      var pool = _PoolService(), flushed = <String>[];
+      app
+        ..use('/a', _FlushingService(pool, flushed))
+        ..use('/b', pool);
+      await app.close();
+      expect(flushed, ['flushed']);
+      expect(pool.closes, 1);
+    });
+
+    test('logs services that fail with the same error, each', () async {
+      var error = StateError('Could not close the shared pool.');
+      app
+        ..use('/a', _FailingWith(error))
+        ..use('/b', _FailingWith(error));
+      await expectLater(app.close(), throwsStateError);
+      expect(
+        logged.where((r) => r.message == 'Failed to close a service'),
+        hasLength(2),
+      );
+    });
+
+    test('closes a service another app has closed', () async {
+      var pool = _PoolService();
+      app.use('/pool', pool);
+      await app.close();
+      var other = Angel(logger: app.logger)..use('/pool', pool);
+      await other.close();
+      expect(pool.closes, 2);
+    });
+
+    test('logs a service that fails to close once, though shared', () async {
+      var failing = _PoolService(fails: true);
+      var child = Angel(logger: app.logger)..use('/pool', failing);
+      app
+        ..use('/a', failing)
+        ..use('/b', failing)
+        ..mount('/child', child);
+      await expectLater(app.close(), throwsStateError);
+      expect(failing.closes, 1);
+      expect(
+        logged.where((r) => r.message == 'Failed to close a service'),
+        hasLength(1),
+      );
+    });
+
+    test('closes apps mounted on each other', () async {
+      var pool = _PoolService(), childPool = _PoolService();
+      var child = Angel(logger: app.logger)..use('/pool', childPool);
+      app
+        ..use('/pool', pool)
+        ..mount('/child', child);
+      child.mount('/parent', app);
+      await app.close().timeout(const Duration(seconds: 5));
+      expect(pool.closes, 1);
+      expect(childPool.closes, 1);
+    });
+
+    test('fails as a shutdown hook that fails, and logs a failure to close '
+        'the app then', () async {
+      app
+        ..use('/failing', _PoolService(fails: true))
+        ..shutdownHooks.add((_) => throw ArgumentError('hook failed'));
+      var driver = AngelHttp(app);
+      await driver.startServer();
+      await expectLater(driver.close(), throwsArgumentError);
+      expect(
+        logged.map((r) => '${r.message}: ${r.error}'),
+        contains(
+          allOf(
+            contains('after a shutdown hook failed'),
+            contains('Could not close the pool.'),
+          ),
+        ),
       );
     });
   });
@@ -96,6 +217,25 @@ void main() {
       );
       expect(childPool.closed, isTrue);
       expect(grandchildPool.closed, isTrue);
+    });
+
+    test('runs its hooks and is closed once, though mounted at several '
+        'paths and on several apps', () async {
+      app.mount('/again', child);
+      app.mount('/grandchild', grandchild);
+      var driver = AngelHttp(app);
+      await driver.startServer();
+      await driver.close();
+      expect(hooks.where((h) => h.startsWith('child')), [
+        'child started',
+        'child stopped',
+      ]);
+      expect(hooks.where((h) => h.startsWith('grand')), [
+        'grand started',
+        'grand stopped',
+      ]);
+      expect(childPool.closes, 1);
+      expect(grandchildPool.closes, 1);
     });
 
     test('runs each hook with its own app', () async {

@@ -12,6 +12,7 @@ import 'package:logging/logging.dart';
 import 'package:mime/mime.dart';
 import 'package:tuple/tuple.dart';
 
+import '../util.dart';
 import 'controller.dart';
 import 'env.dart';
 import 'hooked_service.dart';
@@ -216,12 +217,19 @@ class Angel extends Routable {
   /// app [mount]ed on another run with the other's; see [runShutdownHooks].
   final List<AngelConfigurer> shutdownHooks = [];
 
-  /// This app, and the apps [mount]ed on it, at any depth.
-  Iterable<Angel> get _withMounted sync* {
-    yield this;
-    for (var child in _children) {
-      yield* child._withMounted;
+  /// This app, and the apps [mount]ed on it, at any depth, each once,
+  /// though it is mounted at several paths or on several apps.
+  Iterable<Angel> get _withMounted {
+    var seen = Set<Angel>.identity();
+    Iterable<Angel> walk(Angel app) sync* {
+      if (!seen.add(app)) return;
+      yield app;
+      for (var child in app._children) {
+        yield* walk(child);
+      }
     }
+
+    return walk(this);
   }
 
   /// Runs the [startupHooks] of this app and of the apps [mount]ed on it, at
@@ -293,7 +301,10 @@ class Angel extends Routable {
 
     if (router is Angel) {
       router._parent = this;
-      _children.add(router);
+      // Once, though it is mounted at several paths.
+      if (!_children.any((child) => identical(child, router))) {
+        _children.add(router);
+      }
     }
 
     return super.mount(path.toString(), router);
@@ -321,8 +332,17 @@ class Angel extends Routable {
   /// error fails the returned future, once all are closed and this app's
   /// state is cleared. It does not run the [shutdownHooks]: a driver runs
   /// them first, with [runShutdownHooks].
+  ///
+  /// An app, and a service, closes once in a call, though it is mounted, or
+  /// used, at several paths or by several apps, and its failure is logged
+  /// once.
   @override
-  Future<void> close() async {
+  Future<void> close() => _closeIn(_CloseRun());
+
+  Future<void> _closeIn(_CloseRun run) async {
+    // Once in a run, as of an app mounted on several apps, or on itself.
+    if (!run.apps.add(this)) return;
+
     Object? error;
     StackTrace? errorTrace;
     void failed(Object e, StackTrace st) {
@@ -333,15 +353,13 @@ class Angel extends Routable {
     await Future.wait([
       // Each logs what of it failed.
       for (var child in List.of(_children))
-        child.close().catchError((Object e, StackTrace st) => failed(e, st)),
+        child
+            ._closeIn(run)
+            .catchError((Object e, StackTrace st) => failed(e, st)),
       for (var service in List.of(services.values))
-        Future.sync(service.close).then<void>(
-          (_) {},
-          onError: (Object e, StackTrace st) {
-            logger.severe('Failed to close a service', e, st);
-            failed(e, st);
-          },
-        ),
+        run
+            .closeService(service, logger)
+            .catchError((Object e, StackTrace st) => failed(e, st)),
     ]);
 
     super.close();
@@ -575,4 +593,35 @@ class Angel extends Routable {
     viewGenerator ??= _noViewEngineConfigured;
     serializer ??= json.encode;
   }
+}
+
+/// One call of [Angel.close], over the apps mounted on the app: what of them
+/// it has closed, so that each app and service closes once in it.
+class _CloseRun {
+  final Set<Angel> apps = Set.identity();
+  final Map<Service, Future<void>> _services = Map.identity();
+  final Map<Service, Object> _failures = Map.identity();
+
+  /// Closes [service] once in the run, with its own `close`, in which a
+  /// [HookedService] closes the service it wraps through the run too; a
+  /// failure is logged to [logger] once, by the service that fails, and not
+  /// again by a [HookedService] that fails as the service it wraps.
+  Future<void> closeService(Service service, Logger logger) =>
+      _services[service] ??=
+          runZoned(
+            () => Future.sync(service.close),
+            zoneValues: {
+              closeInnerZoneKey: (Service inner) => closeService(inner, logger),
+            },
+          ).then<void>(
+            (_) {},
+            onError: (Object e, StackTrace st) {
+              _failures[service] = e;
+              if (service is! HookedService ||
+                  !identical(_failures[service.inner], e)) {
+                logger.severe('Failed to close a service', e, st);
+              }
+              Error.throwWithStackTrace(e, st);
+            },
+          );
 }

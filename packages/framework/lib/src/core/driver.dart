@@ -133,13 +133,28 @@ abstract class Driver<
 
     // Hooks run first, while services and configuration are still
     // available; app.close() tears those down and clears the hooks. It runs
-    // even if a hook fails, and the hook's error is then rethrown.
+    // even if a hook fails, and the hook's error is then rethrown; an error
+    // of app.close() then is logged, as it would otherwise replace it.
+    Object? hookError;
+    StackTrace? hookTrace;
     try {
       // Of the apps mounted on it too, which app.close() closes.
       await app.runShutdownHooks();
-    } finally {
-      await app.close();
+    } catch (e, st) {
+      hookError = e;
+      hookTrace = st;
     }
+    try {
+      await app.close();
+    } catch (e, st) {
+      if (hookError == null) rethrow;
+      app.logger.severe(
+        'Failed to close the app, after a shutdown hook failed',
+        e,
+        st,
+      );
+    }
+    if (hookError != null) Error.throwWithStackTrace(hookError, hookTrace!);
   }
 
   /// Stops accepting requests, and waits up to [closeTimeout] for those in

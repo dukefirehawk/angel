@@ -83,7 +83,9 @@ class HookedService<Id, Data, T extends Service<Id, Data>>
   }
 
   /// Closes the streams of the hooks, then [inner], and completes once it
-  /// is closed, or fails as it does.
+  /// is closed, or fails as it does. In `Angel.close`, [inner] is closed
+  /// once, though several `HookedService`s wrap it; a subclass that
+  /// overrides this calls `super.close()` for that.
   @override
   Future close() {
     for (var c in _ctrl) {
@@ -101,7 +103,9 @@ class HookedService<Id, Data, T extends Service<Id, Data>>
     afterModified._close();
     afterUpdated._close();
     afterRemoved._close();
-    return Future.sync(inner.close);
+    var closeInner =
+        Zone.current[closeInnerZoneKey] as Future<void> Function(Service)?;
+    return closeInner != null ? closeInner(inner) : Future.sync(inner.close);
   }
 
   /// Adds hooks to this instance.

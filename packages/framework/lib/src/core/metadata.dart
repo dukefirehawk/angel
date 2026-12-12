@@ -26,8 +26,14 @@ class Middleware {
 /// [handler]s of the method's annotations. A method's annotations add to its
 /// class's, and never replace them.
 ///
+/// Those of the class also run first on the routes the controller adds in
+/// `configureRoutes`, and those of its superclasses on its own routes, before
+/// its own.
+///
 /// Annotations are read through the reflector: without reflection, or with a
-/// reflector that has no information about the controller, they are not.
+/// reflector that has no information about the controller, they are not, and
+/// a reflector that reflects but does not describe the controller logs a
+/// warning. Without reflection, add the middleware in `configureRoutes`.
 abstract class HandlerAnnotation {
   const HandlerAnnotation();
 

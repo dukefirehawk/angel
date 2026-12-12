@@ -73,6 +73,53 @@ class GuardedController extends Controller {
   String open() => 'open';
 }
 
+/// Refuses every route, of its methods and of [configureRoutes].
+@Expose('/locked')
+@Refuse()
+class LockedController extends Controller {
+  @override
+  void configureRoutes(Routable routable) {
+    routable.get('/manual', (req, res) => 'manual');
+  }
+
+  @Expose('/method')
+  String method() => 'method';
+}
+
+/// Traces the routes of [configureRoutes], before those of its methods.
+@Expose('/configured')
+@Trace('class')
+class ConfiguredController extends Controller {
+  @override
+  void configureRoutes(Routable routable) {
+    routable.get('/manual', (req, res) => 'manual');
+  }
+
+  @Expose('/method')
+  String method() => 'method';
+}
+
+@Trace('base')
+abstract class BaseController extends Controller {}
+
+@Refuse()
+abstract class RefusingBaseController extends Controller {}
+
+/// Has the annotations of its superclass, before its own, once.
+@Expose('/child')
+@Trace('base')
+@Trace('child')
+class ChildController extends BaseController {
+  @Expose('/method')
+  String method() => 'method';
+}
+
+@Expose('/refused-child')
+class RefusedChildController extends RefusingBaseController {
+  @Expose('/method')
+  String method() => 'method';
+}
+
 void main() {
   late Angel app;
 
@@ -80,6 +127,10 @@ void main() {
     app = Angel(reflector: MirrorsReflector());
     await app.mountController<TracedController>();
     await app.mountController<GuardedController>();
+    await app.mountController<LockedController>();
+    await app.mountController<ConfiguredController>();
+    await app.mountController<ChildController>();
+    await app.mountController<RefusedChildController>();
   });
 
   Future<(int, String)> get(String path) async {
@@ -113,5 +164,22 @@ void main() {
   test('applies to a method that takes the request and response', () async {
     var (_, body) = await get('/traced/raw');
     expect(body, 'class-expose,class,field,raw,done');
+  });
+
+  group('of a class', () {
+    test('guards the routes of configureRoutes', () async {
+      expect((await get('/locked/manual')).$1, 403);
+      expect((await get('/locked/method')).$1, 403);
+    });
+
+    test('runs before the handlers of configureRoutes', () async {
+      expect(await get('/configured/manual'), (200, 'class,"manual"'));
+      expect(await get('/configured/method'), (200, 'class,"method"'));
+    });
+
+    test('of a superclass applies, before the class\'s, once', () async {
+      expect(await get('/child/method'), (200, 'base,child,"method"'));
+      expect((await get('/refused-child/method')).$1, 403);
+    });
   });
 }

@@ -69,6 +69,11 @@ T? getMethodAnnotation<T>(
   return null;
 }
 
+/// The zone value, of a call of `Angel.close`, of the function with which a
+/// `HookedService` closes the service it wraps, so that the call closes that
+/// once, though several wrap it.
+final Object closeInnerZoneKey = Object();
+
 /// The classes [warnIfUndescribed] has warned about, by reflector.
 final Expando<Set<Type>> _warnedUndescribed = Expando('undescribed');
 

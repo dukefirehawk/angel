@@ -79,10 +79,6 @@ class Controller {
       throw Exception('All controllers must carry an @Expose() declaration.');
     }
 
-    var routable = Routable();
-    _mountPoint = router.mount(exposeDecl.path, routable);
-    await configureRoutes(routable);
-
     String name;
     // A reflector without information about this class (e.g. a
     // StaticReflector) is treated like disabled reflection: only the routes
@@ -90,6 +86,23 @@ class Controller {
     var classMirror = canReflect(reflector)
         ? tryReflect(() => reflector.reflectClass(runtimeType))
         : null;
+    var classHandlers = classMirror == null
+        ? const <RequestHandler>[]
+        : _annotationHandlers(_classAnnotations(reflector, classMirror));
+
+    var routable = Routable();
+    _mountPoint = router.mount(exposeDecl.path, routable);
+    if (classHandlers.isEmpty) {
+      await configureRoutes(routable);
+    } else {
+      // The routes of configureRoutes are guarded by the class's
+      // annotations too, and come before those of its methods, as they did.
+      var configured = Routable();
+      await configureRoutes(configured);
+      if (configured.routes.isNotEmpty) {
+        routable.chain(classHandlers).mount('/', configured);
+      }
+    }
     var logger = _app?.logger ?? (router is Angel ? router.logger : null);
     if (logger != null) {
       warnIfUndescribed(
@@ -106,7 +119,7 @@ class Controller {
       // Pre-reflect methods
       final handlers = <RequestHandler>[
         ...exposeDecl.middleware,
-        ..._annotationHandlers(classMirror.annotations),
+        ...classHandlers,
         ...middleware,
       ];
       classMirror.declarations.forEach(
@@ -119,6 +132,21 @@ class Controller {
 
     // Return the name.
     return exposeDecl.as?.isNotEmpty == true ? exposeDecl.as! : name;
+  }
+
+  /// The annotations of the class of [classMirror], after those of its
+  /// superclasses, farthest first, that [reflector] describes: an
+  /// annotation of a superclass applies to its subclasses, once.
+  static List<ReflectedInstance> _classAnnotations(
+    Reflector reflector,
+    ReflectedClass classMirror,
+  ) {
+    var seen = <Object?>{};
+    return [
+      for (var type in classMirror.supertypes.reversed)
+        ...?tryReflect(() => reflector.reflectClass(type))?.annotations,
+      ...classMirror.annotations,
+    ].where((a) => seen.add(a.reflectee)).toList();
   }
 
   /// The handlers of the [HandlerAnnotation]s among [annotations], in their
