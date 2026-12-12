@@ -171,6 +171,12 @@ class Angel extends Routable {
   /// Determines whether to allow HTTP request method overrides.
   bool allowMethodOverrides = true;
 
+  /// How long [close] and [stop] wait for each of this app's services to
+  /// close. A service still closing then is logged, with a warning, and left
+  /// closing, so that the app closes, as does the driver that serves it.
+  /// `null` waits for as long as it takes.
+  Duration? serviceCloseTimeout = const Duration(seconds: 10);
+
   /// The apps mounted on this one, with [mount], or through the routers of
   /// [chain] or `group`, at any depth of the routers between: each once, in
   /// the order they are linked. Not those mounted on them, which are their
@@ -284,15 +290,35 @@ class Angel extends Routable {
   ///
   /// An app that a hook mounts, before or after it awaits, is started once
   /// the hooks are done, and so on, until no app is left unstarted.
+  ///
+  /// If a hook fails, the start is undone, so that another runs the hooks
+  /// again, as a retry once what a hook needs is ready: each app this call
+  /// started is counted down, and one of no start left forgets its hooks'
+  /// run. What the hooks that did not fail opened is not closed.
   Future<void> runStartupHooks() async {
     var started = Set<Angel>.identity();
-    while (true) {
-      var fresh = [
-        for (var app in _withMounted)
-          if (started.add(app)) app,
-      ];
-      if (fresh.isEmpty) return;
-      await Future.wait([for (var app in fresh) app._start()]);
+    try {
+      while (true) {
+        var fresh = [
+          for (var app in _withMounted)
+            if (started.add(app)) app,
+        ];
+        if (fresh.isEmpty) return;
+        await Future.wait([for (var app in fresh) app._start()]);
+      }
+    } catch (_) {
+      for (var app in started) {
+        app._undoStart();
+      }
+      rethrow;
+    }
+  }
+
+  /// Ends a start of this app that failed, as [runStartupHooks] does.
+  void _undoStart() {
+    if (--_starts <= 0) {
+      _starts = 0;
+      _started = null;
     }
   }
 
@@ -445,13 +471,98 @@ class Angel extends Routable {
   ///
   /// An app, and a service, closes once in a call, though it is mounted, or
   /// used, at several paths or by several apps, and its failure is logged
-  /// once.
+  /// once. A service is waited for for at most [serviceCloseTimeout].
   ///
   /// An app that another start still uses (see [runStartupHooks]), as one
   /// mounted on another app that serves, or served by a driver of its own, is
   /// not closed: the start this ends is, and it is closed once the last is.
   @override
   Future<void> close() => _closeIn(_CloseRun());
+
+  /// Stops this app as a driver does once it has drained: ends the start of
+  /// it and of the apps mounted on it (see [runStartupHooks]), runs the
+  /// [shutdownHooks] of those whose last start this ends, or that were
+  /// never started, all at once, each with its own app, then closes them,
+  /// as [close] does. The others are left open, for the starts that still
+  /// use them.
+  ///
+  /// Which apps it stops is settled as it is called, so that stops at once,
+  /// as of two drivers of an app closed together, stop it once, with its
+  /// hooks. With [onError], each failed hook is given to it; without, the
+  /// first error is rethrown once the apps are closed, and an error of
+  /// closing them then is logged. The hooks are waited for for at most
+  /// [hooksTimeout], if given, after which [onHooksTimeout] is called and the
+  /// apps are closed anyway.
+  Future<void> stop({
+    void Function(Object error, StackTrace stackTrace)? onError,
+    Duration? hooksTimeout,
+    void Function()? onHooksTimeout,
+  }) async {
+    // Settled at once, before any await.
+    var stopping = <Angel>[];
+    var seen = Set<Angel>.identity();
+    void countDown(Angel app) {
+      if (!seen.add(app)) return;
+      if (app._stopsLast) {
+        app._starts = 0;
+        app._started = null;
+        stopping.add(app);
+      } else {
+        app._starts--;
+      }
+      app._childApps().forEach(countDown);
+    }
+
+    countDown(this);
+
+    Object? hookError;
+    StackTrace? hookTrace;
+    Future<void> hooks = Future.wait([
+      for (var app in stopping)
+        for (var hook in List.of(app.shutdownHooks))
+          app
+              .configure(hook)
+              .then<void>(
+                (_) {},
+                onError: (Object e, StackTrace st) {
+                  if (onError != null) return onError(e, st);
+                  hookError ??= e;
+                  hookTrace ??= st;
+                },
+              ),
+    ]).then((_) {});
+    if (hooksTimeout != null) {
+      hooks = hooks.timeout(
+        hooksTimeout,
+        onTimeout: () => onHooksTimeout?.call(),
+      );
+    }
+    await hooks;
+
+    var run = _CloseRun();
+    run.apps.addAll(stopping);
+    Object? closeError;
+    StackTrace? closeTrace;
+    await Future.wait([
+      for (var app in stopping)
+        app._closeOwn(run).catchError((Object e, StackTrace st) {
+          closeError ??= e;
+          closeTrace ??= st;
+        }),
+    ]);
+
+    if (hookError case var e?) {
+      if (closeError case var c?) {
+        logger.severe(
+          'Failed to close the app, after a shutdown hook failed',
+          c,
+          closeTrace,
+        );
+      }
+      Error.throwWithStackTrace(e, hookTrace!);
+    }
+    if (closeError case var e?) Error.throwWithStackTrace(e, closeTrace!);
+  }
 
   Future<void> _closeIn(_CloseRun run) async {
     // Once in a run, as of an app mounted on several apps, or on itself.
@@ -481,10 +592,25 @@ class Angel extends Routable {
         child
             ._closeIn(run)
             .catchError((Object e, StackTrace st) => failed(e, st)),
+      _closeOwn(run).catchError((Object e, StackTrace st) => failed(e, st)),
+    ]);
+    if (error case var e?) Error.throwWithStackTrace(e, errorTrace!);
+  }
+
+  /// Closes this app's services and clears its state, but not the apps
+  /// mounted on it; fails with the first error, once all are closed.
+  Future<void> _closeOwn(_CloseRun run) async {
+    Object? error;
+    StackTrace? errorTrace;
+    await Future.wait([
       for (var service in List.of(services.values))
-        run
-            .closeService(service, logger)
-            .catchError((Object e, StackTrace st) => failed(e, st)),
+        run.closeService(service, logger, serviceCloseTimeout).catchError((
+          Object e,
+          StackTrace st,
+        ) {
+          error ??= e;
+          errorTrace ??= st;
+        }),
     ]);
 
     super.close();
@@ -730,24 +856,44 @@ class _CloseRun {
   /// [HookedService] closes the service it wraps through the run too; a
   /// failure is logged to [logger] once, by the service that fails, and not
   /// again by a [HookedService] that fails as the service it wraps.
-  Future<void> closeService(Service service, Logger logger) =>
-      _services[service] ??=
-          runZoned(
-            () => Future.sync(service.close),
-            zoneValues: {
-              closeInnerZoneKey: (Service inner) => closeService(inner, logger),
-            },
-          ).then<void>(
-            (_) {},
-            onError: (Object e, StackTrace st) {
-              _failures[service] = e;
-              if (service is! HookedService ||
-                  !identical(_failures[service.inner], e)) {
-                logger.severe('Failed to close a service', e, st);
-              }
-              Error.throwWithStackTrace(e, st);
-            },
-          );
+  ///
+  /// With [timeout], the returned future completes once it has passed, with a
+  /// warning, if the service is still closing; a failure of it later is still
+  /// logged. The services a [HookedService] wraps are waited for as part of
+  /// it.
+  Future<void> closeService(
+    Service service,
+    Logger logger, [
+    Duration? timeout,
+  ]) {
+    var closing = _close(service, logger);
+    if (timeout == null) return closing;
+    return closing.timeout(
+      timeout,
+      onTimeout: () => logger.warning(
+        'A service, ${service.runtimeType}, did not close within $timeout; '
+        'it is left closing',
+      ),
+    );
+  }
+
+  Future<void> _close(Service service, Logger logger) => _services[service] ??=
+      runZoned(
+        () => Future.sync(service.close),
+        zoneValues: {
+          closeInnerZoneKey: (Service inner) => _close(inner, logger),
+        },
+      ).then<void>(
+        (_) {},
+        onError: (Object e, StackTrace st) {
+          _failures[service] = e;
+          if (service is! HookedService ||
+              !identical(_failures[service.inner], e)) {
+            logger.severe('Failed to close a service', e, st);
+          }
+          Error.throwWithStackTrace(e, st);
+        },
+      );
 }
 
 /// A router of [Angel.chain], whose `mount` makes [app] the parent of an app

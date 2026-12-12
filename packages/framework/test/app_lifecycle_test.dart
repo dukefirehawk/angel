@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:angel3_framework/angel3_framework.dart';
 import 'package:angel3_framework/http.dart';
 import 'package:logging/logging.dart';
@@ -33,6 +35,14 @@ class _FailingWith extends Service {
 }
 
 /// A HookedService of its own close, as one that flushes a log first.
+/// A service whose close completes as [closing] does.
+class _HangingService extends Service {
+  final closing = Completer<void>();
+
+  @override
+  Future close() => closing.future;
+}
+
 class _FlushingService extends HookedService {
   final List<String> flushed;
 
@@ -56,6 +66,52 @@ void main() {
   });
 
   group('closing', () {
+    test('leaves a service closing after the time limit, with a warning, and '
+        'closes the others', () async {
+      var hanging = _HangingService(), pool = _PoolService();
+      app
+        ..serviceCloseTimeout = const Duration(milliseconds: 200)
+        ..use('/hanging', hanging)
+        ..use('/pool', pool);
+      var driver = AngelHttp(app);
+      await driver.startServer();
+      await driver.close().timeout(const Duration(seconds: 5));
+      expect(pool.closed, isTrue);
+      expect(
+        logged.where((r) => r.level == Level.WARNING).map((r) => r.message),
+        [contains('did not close within')],
+      );
+    });
+
+    test('logs a service that fails after the time limit', () async {
+      var hanging = _HangingService();
+      app
+        ..serviceCloseTimeout = const Duration(milliseconds: 50)
+        ..use('/hanging', hanging);
+      await app.close();
+      hanging.closing.completeError(StateError('Closed too late.'));
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        logged.map((r) => '${r.message}: ${r.error}'),
+        contains(contains('Closed too late.')),
+      );
+    });
+
+    test('waits for a service as long as it takes, without a time '
+        'limit', () async {
+      var hanging = _HangingService();
+      app
+        ..serviceCloseTimeout = null
+        ..use('/hanging', hanging);
+      var closed = false;
+      var closing = app.close().then((_) => closed = true);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(closed, isFalse);
+      hanging.closing.complete();
+      await closing;
+      expect(logged.where((r) => r.level == Level.WARNING), isEmpty);
+    });
+
     test('waits for its services to close', () async {
       var pool = _PoolService();
       // Wrapped in a HookedService, as app.use does.
@@ -446,6 +502,57 @@ void main() {
       expect(dbPool.closes, 0);
       await second.close();
       expect(dbPool.closes, 1);
+    });
+
+    test('of two drivers closed at once runs its shutdown hooks once, and '
+        'is closed', () async {
+      app.mount('/api', api);
+      other.mount('/api', api);
+      var first = AngelHttp(app), second = AngelHttp(other);
+      await first.startServer();
+      await second.startServer();
+      await Future.wait([first.close(), second.close()]);
+      expect(hooks, ['started', 'stopped']);
+      expect(pool.closes, 1);
+    });
+
+    test('of one app served by two drivers closed at once runs its shutdown '
+        'hooks once, and is closed', () async {
+      var first = AngelHttp(api), second = AngelHttp(api);
+      await first.startServer();
+      await second.startServer();
+      await Future.wait([first.close(), second.close()]);
+      expect(hooks, ['started', 'stopped']);
+      expect(pool.closes, 1);
+    });
+
+    test('stopped twice at once, of two starts, runs its shutdown hooks '
+        'once, and is closed', () async {
+      await api.runStartupHooks();
+      await api.runStartupHooks();
+      await Future.wait([api.stop(), api.stop()]);
+      expect(hooks, ['started', 'stopped']);
+      expect(pool.closes, 1);
+    });
+
+    test('whose startup hook fails starts again, running its hooks, and is '
+        'stopped once', () async {
+      var ready = false;
+      api.startupHooks.add((_) {
+        if (!ready) throw StateError('The database is not ready.');
+      });
+      app.mount('/api', api);
+      var driver = AngelHttp(app);
+      await expectLater(driver.startServer(), throwsStateError);
+      await expectLater(driver.startServer(), throwsStateError);
+      expect(hooks, ['started', 'started']);
+
+      ready = true;
+      await driver.startServer();
+      expect(hooks, ['started', 'started', 'started']);
+      await driver.close();
+      expect(hooks.last, 'stopped');
+      expect(pool.closes, 1);
     });
 
     test('started twice at once runs its hooks once, and both wait for '

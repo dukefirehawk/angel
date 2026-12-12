@@ -783,22 +783,16 @@ class HotReloader {
   /// most [shutdownGracePeriod]. [what] names it in warnings.
   Future<void> _closeApp(Angel app, String what) async {
     try {
-      // The app's close clears its hooks, which have all started by then.
-      await app
-          .runShutdownHooks(
-            onError: (e, st) =>
-                _logWarning('A shutdown hook of $what failed.', e, st),
-          )
-          .timeout(
-            shutdownGracePeriod,
-            onTimeout: () {
-              _logWarning(
-                'The shutdown hooks of $what were not done after '
-                '$shutdownGracePeriod; it is closed anyway.',
-              );
-            },
-          );
-      await app.close();
+      // Of the apps mounted on it too, but those another server still uses.
+      await app.stop(
+        onError: (e, st) =>
+            _logWarning('A shutdown hook of $what failed.', e, st),
+        hooksTimeout: shutdownGracePeriod,
+        onHooksTimeout: () => _logWarning(
+          'The shutdown hooks of $what were not done after '
+          '$shutdownGracePeriod; it is closed anyway.',
+        ),
+      );
     } catch (e, st) {
       _logWarning('Could not close $what.', e, st);
     }

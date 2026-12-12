@@ -79,11 +79,7 @@ class TestClient extends client.BaseAngelClient {
     await super.close();
     await Future.wait(_services.map((s) => s.close()));
     _services.clear();
-    try {
-      await server.runShutdownHooks();
-    } finally {
-      await server.close();
-    }
+    await server.stop();
   }
 
   /// Opens a WebSockets connection to the server. This will automatically bind the server
