@@ -340,6 +340,18 @@ class Angel extends Routable {
     return super.chain(middleware);
   }
 
+  /// A chain whose `mount` makes this app the [parent] of an app mounted on
+  /// it, as [mount] does.
+  @override
+  ChainedRouter<RequestHandler> createChain(
+    Iterable<RequestHandler> middleware,
+  ) => _AppChain(this, this, middleware);
+
+  /// A router for `group` whose `mount` makes this app the [parent] of an
+  /// app mounted on it, as [mount] does.
+  @override
+  Router<RequestHandler> createGroup() => _AppGroup(this);
+
   /// Loads some base dependencies into the service container.
   void bootstrapContainer() {
     if (runtimeType != Angel) {
@@ -653,4 +665,47 @@ class _CloseRun {
               Error.throwWithStackTrace(e, st);
             },
           );
+}
+
+/// A router of [Angel.chain], whose `mount` makes [app] the parent of an app
+/// mounted on it, as [Angel.mount] does.
+class _AppChain extends ChainedRouter<RequestHandler> {
+  final Angel app;
+
+  _AppChain(this.app, super.root, super.middleware);
+
+  @override
+  SymlinkRoute<RequestHandler> mount(
+    String path,
+    Router<RequestHandler> router,
+  ) {
+    if (router is Angel) router._parent = app;
+    return super.mount(path, router);
+  }
+}
+
+/// A router of `Angel.group`, whose `mount` makes [app] the parent of an app
+/// mounted on it, as [Angel.mount] does, as do the routers of its own groups
+/// and chains.
+class _AppGroup extends Router<RequestHandler> {
+  final Angel app;
+
+  _AppGroup(this.app);
+
+  @override
+  SymlinkRoute<RequestHandler> mount(
+    String path,
+    Router<RequestHandler> router,
+  ) {
+    if (router is Angel) router._parent = app;
+    return super.mount(path, router);
+  }
+
+  @override
+  ChainedRouter<RequestHandler> createChain(
+    Iterable<RequestHandler> middleware,
+  ) => _AppChain(app, this, middleware);
+
+  @override
+  Router<RequestHandler> createGroup() => _AppGroup(app);
 }

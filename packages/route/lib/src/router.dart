@@ -151,11 +151,23 @@ class Router<T> {
   ///
   /// The resulting router can be chained, too.
   ChainedRouter<T> chain(Iterable<T> middleware) {
-    var piped = ChainedRouter<T>(this, middleware);
+    var piped = createChain(middleware);
     var route = SymlinkRoute<T>('/', piped);
     _add(route);
     return piped;
   }
+
+  /// The router that [chain] links to this one, of [middleware], and that
+  /// [ChainedRouter.chain] and [ChainedRouter.group] of it make, of theirs:
+  /// a [ChainedRouter] of this router. For subclasses, as of a router that
+  /// does more as a router is mounted on it, to give one of their own.
+  ChainedRouter<T> createChain(Iterable<T> middleware) =>
+      ChainedRouter<T>(this, middleware);
+
+  /// The router that [group] and [groupAsync] pass their callback, before
+  /// the group's middleware is added to it: a plain [Router]. For subclasses
+  /// to give one of their own, as [createChain].
+  Router<T> createGroup() => Router<T>();
 
   /// Returns a [Router] with a duplicated version of this tree.
   Router<T> clone() {
@@ -235,7 +247,7 @@ class Router<T> {
     Iterable<T> middleware = const [],
     String name = '',
   }) {
-    final router = Router<T>().._middleware.addAll(middleware);
+    final router = createGroup().._middleware.addAll(middleware);
     callback(router);
     return mount(path, router)..name = name;
   }
@@ -247,7 +259,7 @@ class Router<T> {
     Iterable<T> middleware = const [],
     String name = '',
   }) async {
-    final router = Router<T>().._middleware.addAll(middleware);
+    final router = createGroup().._middleware.addAll(middleware);
     await callback(router);
     return mount(path, router)..name = name;
   }
@@ -529,9 +541,9 @@ class Router<T> {
 
 class ChainedRouter<T> extends Router<T> {
   final List<T> _handlers = <T>[];
-  Router _root;
+  final Router<T> _root;
 
-  ChainedRouter.empty() : _root = Router();
+  ChainedRouter.empty() : _root = Router<T>();
 
   ChainedRouter(this._root, Iterable<T> middleware) {
     _handlers.addAll(middleware);
@@ -561,7 +573,7 @@ class ChainedRouter<T> extends Router<T> {
     Iterable<T> middleware = const [],
     String? name,
   }) {
-    final router = ChainedRouter<T>(_root, [..._handlers, ...middleware]);
+    final router = _root.createChain([..._handlers, ...middleware]);
     callback(router);
     // Its routes already include the chained handlers.
     return super.mount(path, router)..name = name;
@@ -574,7 +586,7 @@ class ChainedRouter<T> extends Router<T> {
     Iterable<T> middleware = const [],
     String? name,
   }) async {
-    final router = ChainedRouter<T>(_root, [..._handlers, ...middleware]);
+    final router = _root.createChain([..._handlers, ...middleware]);
     await callback(router);
     // Its routes already include the chained handlers.
     return super.mount(path, router)..name = name;
@@ -588,8 +600,7 @@ class ChainedRouter<T> extends Router<T> {
 
   @override
   ChainedRouter<T> chain(Iterable<T> middleware) {
-    final piped = ChainedRouter<T>.empty().._root = _root;
-    piped._handlers.addAll([..._handlers, ...middleware]);
+    final piped = _root.createChain([..._handlers, ...middleware]);
     var route = SymlinkRoute<T>('/', piped);
     _add(route);
     return piped;

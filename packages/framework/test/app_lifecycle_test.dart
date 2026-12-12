@@ -293,6 +293,41 @@ void main() {
       expect(child.children, [same(grandchild)]);
     });
 
+    test('has as its parent the app it is mounted on, however mounted', () {
+      var chained = Angel(), chainedTwice = Angel(), grouped = Angel();
+      var nested = Angel(), chainedInGroup = Angel();
+      app.chain([(req, res) => true]).mount('/chained', chained);
+      app
+          .chain([(req, res) => true])
+          .chain([(req, res) => true])
+          .mount('/twice', chainedTwice);
+      app.group('/v1', (router) {
+        router.mount('/grouped', grouped);
+        router.group('/v2', (inner) => inner.mount('/nested', nested));
+        router.chain([(req, res) => true]).mount('/chained', chainedInGroup);
+      });
+      for (var mounted in [
+        child,
+        chained,
+        chainedTwice,
+        grouped,
+        nested,
+        chainedInGroup,
+      ]) {
+        expect(mounted.parent, same(app));
+      }
+      expect(grandchild.parent, same(child));
+    });
+
+    test('of a parent finds its properties, however mounted', () {
+      var chained = Angel(), grouped = Angel();
+      app.configuration['db_url'] = 'postgres://db';
+      app.chain([(req, res) => true]).mount('/chained', chained);
+      app.group('/v1', (router) => router.mount('/grouped', grouped));
+      expect(chained.findProperty('db_url'), 'postgres://db');
+      expect(grouped.findProperty('db_url'), 'postgres://db');
+    });
+
     test('runs each hook with its own app', () async {
       var configured = <Angel>[];
       child.startupHooks

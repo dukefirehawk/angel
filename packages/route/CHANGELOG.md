@@ -1,5 +1,11 @@
 # Change Log
 
+## 10.4.0
+
+### New in 10.4.0
+
+* **Router factories:** `Router.createChain` makes the router that `chain` links, and that the `chain` and `group` of a `ChainedRouter` make, and `Router.createGroup` the router that `group` and `groupAsync` pass their callback, so that a subclass gives routers of its own, as `angel3_framework`'s `Angel` does to make an app mounted through them its child. By default they make a `ChainedRouter` and a plain `Router`, as before
+
 ## 10.3.0
 
 ### Changes in 10.3.0
