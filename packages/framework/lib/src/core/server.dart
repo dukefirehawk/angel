@@ -114,8 +114,6 @@ class Angel extends Routable {
   static Future<String> _noViewEngineConfigured(String view, [Map? data]) =>
       Future.value('No view engine has been configured yet.');
 
-  final List<Angel> _children = [];
-
   /// Resolved routes cached in production, keyed by method and request path.
   ///
   /// Holds at most [maxHandlerCacheSize] entries, evicting the least
@@ -173,8 +171,32 @@ class Angel extends Routable {
   /// Determines whether to allow HTTP request method overrides.
   bool allowMethodOverrides = true;
 
-  /// All child application mounted on this instance.
-  List<Angel> get children => List<Angel>.unmodifiable(_children);
+  /// The apps mounted on this one, with [mount], or through the routers of
+  /// [chain] or `group`, at any depth of the routers between: each once, in
+  /// the order they are linked. Not those mounted on them, which are their
+  /// [children].
+  List<Angel> get children => List<Angel>.unmodifiable(_childApps());
+
+  /// The apps of [children], found by walking the links of the routers
+  /// mounted on this one, as they are now.
+  List<Angel> _childApps() {
+    var apps = <Angel>[];
+    var seenApps = Set<Angel>.identity()..add(this);
+    var seenRouters = Set<Router<RequestHandler>>.identity()..add(this);
+    void walk(Router<RequestHandler> router) {
+      for (var link in router.links) {
+        var linked = link.router;
+        if (linked is Angel) {
+          if (seenApps.add(linked)) apps.add(linked);
+        } else if (seenRouters.add(linked)) {
+          walk(linked);
+        }
+      }
+    }
+
+    walk(this);
+    return apps;
+  }
 
   final Map<Pattern, Controller> _controllers = {};
 
@@ -217,14 +239,14 @@ class Angel extends Routable {
   /// app [mount]ed on another run with the other's; see [runShutdownHooks].
   final List<AngelConfigurer> shutdownHooks = [];
 
-  /// This app, and the apps [mount]ed on it, at any depth, each once,
-  /// though it is mounted at several paths or on several apps.
+  /// This app, and the apps mounted on it (see [children]), at any depth,
+  /// each once, though it is mounted at several paths or on several apps.
   Iterable<Angel> get _withMounted {
     var seen = Set<Angel>.identity();
     Iterable<Angel> walk(Angel app) sync* {
       if (!seen.add(app)) return;
       yield app;
-      for (var child in app._children) {
+      for (var child in app._childApps()) {
         yield* walk(child);
       }
     }
@@ -299,15 +321,23 @@ class Angel extends Routable {
       );
     }
 
-    if (router is Angel) {
-      router._parent = this;
-      // Once, though it is mounted at several paths.
-      if (!_children.any((child) => identical(child, router))) {
-        _children.add(router);
-      }
-    }
+    if (router is Angel) router._parent = this;
 
     return super.mount(path.toString(), router);
+  }
+
+  @override
+  ChainedRouter<RequestHandler> chain(Iterable<RequestHandler> middleware) {
+    if (_flattened != null) {
+      logger.warning(
+        'WARNING: You added a chain of middleware to the router, after it had been optimized.',
+      );
+      logger.warning(
+        'Its routes will be ignored, and no requests will ever reach them.',
+      );
+    }
+
+    return super.chain(middleware);
   }
 
   /// Loads some base dependencies into the service container.
@@ -352,7 +382,7 @@ class Angel extends Routable {
 
     await Future.wait([
       // Each logs what of it failed.
-      for (var child in List.of(_children))
+      for (var child in _childApps())
         child
             ._closeIn(run)
             .catchError((Object e, StackTrace st) => failed(e, st)),
@@ -367,7 +397,6 @@ class Angel extends Routable {
     _preContained.clear();
     handlerCache.clear();
     encoders.clear();
-    _children.clear();
     //_parent = null;
     //logger = null;
     //_flattened = null;

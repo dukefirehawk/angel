@@ -177,6 +177,20 @@ void main() {
     });
   });
 
+  test('warns of a chain added once the routes are optimized', () {
+    app.optimizeForProduction(force: true);
+    app.chain([(req, res) => true]).get('/late', (req, res) => 'late');
+    expect(
+      logged.map((r) => r.message),
+      contains(
+        contains(
+          'chain of middleware to the router, after it had been '
+          'optimized',
+        ),
+      ),
+    );
+  });
+
   group('a mounted app', () {
     late Angel child, grandchild;
     late _PoolService childPool, grandchildPool;
@@ -236,6 +250,47 @@ void main() {
       ]);
       expect(childPool.closes, 1);
       expect(grandchildPool.closes, 1);
+    });
+
+    test('through chain or group runs its hooks, and is closed', () async {
+      var chained = Angel(logger: app.logger),
+          grouped = Angel(logger: app.logger);
+      var chainedPool = _PoolService(), groupedPool = _PoolService();
+      chained
+        ..use('/pool', chainedPool)
+        ..startupHooks.add((_) => hooks.add('chained started'))
+        ..shutdownHooks.add((_) => hooks.add('chained stopped'));
+      grouped
+        ..use('/pool', groupedPool)
+        ..startupHooks.add((_) => hooks.add('grouped started'))
+        ..shutdownHooks.add((_) => hooks.add('grouped stopped'));
+      app.chain([(req, res) => true]).mount('/chained', chained);
+      app.group('/v1', (router) => router.mount('/grouped', grouped));
+
+      var driver = AngelHttp(app);
+      await driver.startServer();
+      await driver.close();
+      expect(
+        hooks,
+        containsAll([
+          'chained started',
+          'chained stopped',
+          'grouped started',
+          'grouped stopped',
+        ]),
+      );
+      expect(chainedPool.closes, 1);
+      expect(groupedPool.closes, 1);
+    });
+
+    test('is listed in children however mounted, once, without the apps '
+        'mounted on it', () {
+      var chained = Angel(), grouped = Angel();
+      app.chain([(req, res) => true]).mount('/chained', chained);
+      app.group('/v1', (router) => router.mount('/grouped', grouped));
+      app.mount('/again', child);
+      expect(app.children, [same(child), same(chained), same(grouped)]);
+      expect(child.children, [same(grandchild)]);
     });
 
     test('runs each hook with its own app', () async {
