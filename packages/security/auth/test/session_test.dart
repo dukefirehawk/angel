@@ -15,6 +15,65 @@ void main() {
   sessions<User>('typed');
   sessions<dynamic>('untyped');
 
+  for (var mounted in [false, true]) {
+    test('a map of the ${mounted ? 'parent ' : ''}app is no user', () async {
+      var parent = Angel();
+      var app = mounted ? Angel() : parent;
+      parent.container.registerSingleton<Map<String, dynamic>>({
+        'id': 'settings',
+      });
+      var auth = AngelAuth<Map<String, dynamic>>(
+        jwtKey: 'key',
+        serializer: (user) => user['id'] as String,
+        deserializer: (id) => {'id': id},
+        authoritiesOf: (user, token) => Authorities(roles: {'user'}),
+        enforceIp: false,
+      );
+      auth.strategies['local'] = LocalAuthStrategy(
+        (username, password) => password == 'right' ? {'id': username} : null,
+      );
+      // The container of a request is a child of that of the parent.
+      await parent.configure(auth.configureServer);
+      var posts = app.use('/posts', MapService()) as HookedService;
+      posts.beforeAll(
+        restrictToOwner(
+          field: 'authorId',
+          idOf: (Map<String, dynamic> user) => user['id'],
+        ),
+      );
+      app
+        ..get(
+          '/user',
+          (RequestContext req, res) =>
+              req.container!.make<Map<String, dynamic>>(),
+          middleware: [requireAuthentication<Map<String, dynamic>>()],
+        )
+        ..get('/role', (req, res) => 'ok', middleware: [requireRole('user')])
+        ..post('/login', auth.authenticate('local'));
+      if (mounted) parent.mount('/sub', app);
+      var at = mounted ? '/sub' : '';
+
+      for (var path in ['/user', '/role', '/posts']) {
+        expect((await send(parent, 'GET', '$at$path')).status, 401);
+      }
+      var got = await send(
+        parent,
+        'POST',
+        '$at/login',
+        body: login('bob', 'wrong'),
+      );
+      expect(got.status, 401);
+      expect(got.cookies, isEmpty);
+
+      got = await send(parent, 'POST', '$at/login', body: login('bob'));
+      expect(got.status, 200);
+      var jwt = got.cookies.single.value;
+      got = await send(parent, 'GET', '$at/user', cookie: jwt);
+      expect(got.body, '{"id":"bob"}');
+      expect((await send(parent, 'GET', '$at/posts', cookie: jwt)).body, '[]');
+    });
+  }
+
   group('claims', () {
     test('of an exp before iat are refused', () {
       var now = DateTime.now().millisecondsSinceEpoch / 1000;
@@ -100,8 +159,10 @@ void sessions<U>(String kind) => group('$kind:', () {
   /// Answers the user registered in the request, and its roles.
   Future<Object?> whoami(RequestContext req, ResponseContext res) async {
     var container = req.container!;
+    // First, as it reads the JWT.
+    var roles = await rolesOf(req);
     var user = container.has<User>() ? container.make<User>().id : null;
-    return '$user ${await rolesOf(req)}';
+    return '$user $roles';
   }
 
   Future<Got> run(
@@ -159,6 +220,27 @@ void sessions<U>(String kind) => group('$kind:', () {
         expect(token.payload, {'mine': 1});
       });
     }
+
+    test('tells onLogin of one in its tokenCallback once accepted', () async {
+      await run([
+        authenticate((req, res, token, user) async {
+          await auth.login(token, req, res);
+          await Future<void>.delayed(Duration.zero);
+          events.add('callback');
+        }),
+      ]);
+      expect(events, ['callback', 'in bob', 'in bob']);
+    });
+
+    test('with a logout in its tokenCallback leaves no user', () async {
+      var got = await run([
+        authenticate((req, res, token, user) async {
+          await auth.logout()(req, res);
+        }),
+      ]);
+      expect(got.body, '"null 401"');
+      expect(cookieOf(got), '');
+    });
 
     test('of no user before', () async {
       var got = await run([authenticate()]);
@@ -227,8 +309,7 @@ void sessions<U>(String kind) => group('$kind:', () {
           expect(cookieOf(got), 'bob');
           expect(inCallback, 'editor');
           expect(events, ['out alice', 'in bob']);
-          // The request keeps its user and their roles, never a mix.
-          expect(got.body, '"alice admin"');
+          expect(got.body, '"bob editor"');
         });
 
         test('then a wrong password is a 401', () async {
@@ -264,7 +345,61 @@ void sessions<U>(String kind) => group('$kind:', () {
             as: 'alice',
           );
           expect(cookieOf(got), 'bob');
-          expect(got.body, '"alice admin"');
+          expect(got.body, '"bob editor"');
+        });
+
+        test('there is no user', () async {
+          var got = await run(after([]), as: 'alice');
+          expect(got.body, '"null 401"');
+          expect(cookieOf(got), '');
+          for (var check in [
+            requireRole('admin'),
+            requireAuthentication<User>(),
+            requireAuthentication<U>(),
+          ]) {
+            await configure(create());
+            expect((await run(after([check]), as: 'alice')).status, 401);
+          }
+        });
+
+        test('a second one tells of no user', () async {
+          await run(after([auth.logout()]), as: 'alice');
+          expect(events, ['out alice']);
+        });
+
+        test('then a refused login leaves it logged out', () async {
+          var got = await run(
+            after([optional(authenticate(refuse))]),
+            as: 'alice',
+          );
+          expect(got.body, '"null 401"');
+          expect(cookieOf(got), '');
+        });
+
+        test('the tokenCallback of a login has only the new user', () async {
+          var got = await run(
+            after([
+              authenticate((req, res, token, user) async {
+                var container = req.container!;
+                events.addAll([
+                  container.make<User>().id,
+                  (await container.makeAsync<User>()).id,
+                  (await container.makeAsync<AuthToken>()).userId,
+                  '${await rolesOf(req)}',
+                ]);
+              }),
+            ]),
+            as: 'alice',
+          );
+          expect(got.body, '"bob editor"');
+          expect(events, [
+            'out alice',
+            'bob',
+            'bob',
+            'bob',
+            'editor',
+            'in bob',
+          ]);
         });
       });
     }
@@ -311,22 +446,37 @@ void sessions<U>(String kind) => group('$kind:', () {
     for (var as in [null, 'bob']) {
       var kindOf = as == null ? 'without a cookie' : 'over another\'s cookie';
 
-      test('gives no roles, $kindOf', () async {
+      test('leaves the request as it was, $kindOf', () async {
         var got = await run(
           [optional(authenticate(refuse))],
           as: as,
           user: 'alice',
         );
-        expect(got.body, '"alice 401"');
+        expect(got.body, as == null ? '"null 401"' : '"bob editor"');
         expect(cookieOf(got), isNull);
         expect(events, ['refused 403']);
       });
 
-      test('passes no check, $kindOf', () async {
-        for (var check in [
-          requireRole('admin'),
-          requireAuthentication<User>(),
-          requireAuthentication<U>(),
+      test('leaves nothing to inject, $kindOf', () async {
+        await run(
+          [
+            optional(authenticate(refuse)),
+            (req, res) {
+              events.add('${req.container!.has<User>()}');
+              events.add('${req.container!.has<AuthToken>()}');
+              return true;
+            },
+          ],
+          as: as,
+          user: 'alice',
+        );
+        expect(events, ['refused 403', 'false', 'false']);
+      });
+
+      test('passes checks only as the user of the JWT, $kindOf', () async {
+        for (var (check, status) in [
+          (requireRole('admin'), as == null ? 401 : 403),
+          (requireAuthentication<U>(), as == null ? 401 : 200),
         ]) {
           await configure(create());
           var got = await run(
@@ -334,20 +484,25 @@ void sessions<U>(String kind) => group('$kind:', () {
             as: as,
             user: 'alice',
           );
-          expect(got.status, 401);
+          expect(got.status, status);
+          if (status == 200) expect(got.body, '"bob editor"');
         }
       });
 
-      test('passes no owner hook, $kindOf', () async {
+      test('gives owner hooks the user of the JWT, $kindOf', () async {
         var posts = app.use('/posts', MapService()) as HookedService;
         posts.beforeAll(
           restrictToOwner(field: 'authorId', idOf: (User u) => u.id),
         );
         await posts.create({'authorId': 'alice'});
+        await posts.create({'authorId': 'bob'});
         app.fallback(optional(authenticate(refuse)));
-        // Of a route after the login.
         app.post('/list', (RequestContext req, ResponseContext res) async {
-          return posts.index({'__requestctx': req, '__responsectx': res});
+          List listed = await posts.index({
+            '__requestctx': req,
+            '__responsectx': res,
+          });
+          return listed.map((post) => post['authorId']).join();
         });
         var got = await send(
           app,
@@ -356,69 +511,76 @@ void sessions<U>(String kind) => group('$kind:', () {
           cookie: as == null ? null : jwtOf(as),
           body: login('alice'),
         );
-        expect(got.status, 401);
+        expect(got.status, as == null ? 401 : 200);
+        if (as != null) expect(got.body, '"bob"');
       });
     }
 
-    // The container keeps the refused user, so no other can be signed in.
     for (var user in ['alice', 'bob']) {
-      test('leaves a login of $user after it to the next request', () async {
-        Object? inCallback;
-        for (var (check, status) in [
-          (null, 200),
-          (requireRole(user == 'alice' ? 'admin' : 'editor'), 401),
-          (requireAuthentication<User>(), 401),
-          (requireAuthentication<U>(), 401),
-        ]) {
-          await configure(create());
-          var got = await run([
-            optional(authenticate(refuse)),
-            (req, res) async {
-              await auth.loginById(user, req, res);
-              return true;
-            },
-            authenticate((req, res, token, user) async {
-              inCallback = await rolesOf(req);
-            }),
-            ?check,
-          ], user: 'alice');
-          expect(got.status, status);
-          if (check == null) expect(got.body, '"alice 401"');
-          expect(cookieOf(got), 'alice');
-          expect(events, ['refused 403', 'in $user', 'in alice']);
-          expect(inCallback, 'admin');
-        }
+      test('lets a login of $user after it sign in', () async {
+        var got = await run([
+          optional(authenticate(refuse)),
+          (req, res) async {
+            await auth.loginById(user, req, res);
+            return true;
+          },
+          requireAuthentication<User>(),
+          requireAuthentication<U>(),
+        ], user: 'alice');
+        expect(got.body, user == 'alice' ? '"alice admin"' : '"bob editor"');
+        expect(cookieOf(got), user);
+        expect(events, ['refused 403', 'in $user']);
       });
     }
 
-    test('counts over a valid JWT of the same user, in every check', () async {
-      for (var checks in [
-        [requireRole('admin')],
-        [requireAuthentication<User>()],
-        [requireAuthentication<U>()],
-        [optional(requireRole('admin')), requireAuthentication<User>()],
-      ]) {
+    test('undoes one that the callback made itself', () async {
+      for (var id in ['alice', 'bob']) {
         await configure(create());
-        var got = await run(
-          [optional(authenticate(refuse)), ...checks],
-          as: 'alice',
-          user: 'alice',
-        );
-        expect(got.status, 401);
+        var got = await run([
+          optional(
+            authenticate((req, res, token, user) async {
+              await auth.loginById(id, req, res);
+              throw AngelHttpException.forbidden();
+            }),
+          ),
+        ]);
+        expect(got.body, '"null 401"');
+        expect(cookieOf(got), isNull);
+        expect(events, ['refused 403']);
       }
     });
 
-    test('counts though the callback signed the user in itself', () async {
+    test('undoes a logout that the callback made', () async {
       var got = await run([
+        requireRole('admin'),
         optional(
           authenticate((req, res, token, user) async {
-            await auth.login(token, req, res);
+            await auth.logout()(req, res);
             throw AngelHttpException.forbidden();
           }),
         ),
-        requireRole('editor'),
-      ]);
-      expect(got.status, 401);
+      ], as: 'alice');
+      expect(got.body, '"alice admin"');
+      expect(cookieOf(got), isNull);
+    });
+
+    test('leaves no roles to what the callback started', () async {
+      for (var refused in [true, false]) {
+        await configure(create());
+        late Future<Object> later;
+        await run([
+          optional(
+            authenticate((req, res, token, user) {
+              later = Future.delayed(
+                const Duration(milliseconds: 20),
+                () => rolesOf(req),
+              );
+              if (refused) throw AngelHttpException.forbidden();
+            }),
+          ),
+        ]);
+        expect(await later, refused ? 401 : 'editor');
+      }
     });
 
     test('then a logout is of the user of the JWT', () async {
@@ -465,8 +627,7 @@ void sessions<U>(String kind) => group('$kind:', () {
         cookie: jwtOf('bob', payload: payload),
         body: login('bob'),
       );
-      if (U == User) expect(got.body, '"bob editor"');
-      expect(got.body, isNot(contains('admin')));
+      expect(got.body, '"bob editor"');
       expect(events.last, '{list: [{a: 1}]}');
     });
 
@@ -557,6 +718,30 @@ void sessions<U>(String kind) => group('$kind:', () {
         'alice admin',
         'editor',
       ]);
+    });
+
+    test('may log out and in, or be refused, on their own', () async {
+      Future<Object?> out(RequestContext req, ResponseContext res) async {
+        await auth.logout()(req, res);
+        var after = await rolesOf(req);
+        await auth.loginById('alice', req, res);
+        return '$after, ${await whoami(req, res)}';
+      }
+
+      Future<Object?> roles(RequestContext req, ResponseContext res) =>
+          rolesOf(req);
+
+      app.get('/socket', (RequestContext req, ResponseContext res) async {
+        // Signed in as a whole, and not only for an action.
+        await auth.loginById('bob', req, res);
+        var got = [
+          await req.container!.runScoped(() => out(req, res)),
+          await req.container!.runScoped(() => roles(req, res)),
+        ];
+        return got.join('; ');
+      });
+      var got = await send(app, 'GET', '/socket');
+      expect(got.body, '"401, alice admin; editor"');
     });
 
     test('of one user have the roles of their own token', () async {

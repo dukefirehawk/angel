@@ -1,5 +1,11 @@
 # Change Log
 
+## 10.3.0
+
+### New in 10.3.0
+
+* **Replacing singletons:** `Container.replaceSingleton` registers a singleton in place of the one a container has, `unregisterSingleton` removes it, and `hasSingleton` tells whether the container itself has one. They never change a parent: in a scope of `runScoped`, they end with it. `angel3_auth` 10.4.0 needs them
+
 ## 10.2.0
 
 ### New in 10.2.0

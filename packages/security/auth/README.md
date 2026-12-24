@@ -109,7 +109,7 @@ Once a strategy succeeds, `authenticate` issues a JWT and sets the `token` cooki
 
 `onLogin` tells you of every new login once it is accepted, however it is answered. It is not told of a login that `tokenCallback` refuses, nor of a user who was already signed in.
 
-To refuse a login, throw from `tokenCallback`. If you catch the error and go on, the request has no user: every check answers 401, even if it came with a valid JWT, and a later login counts from the next request. Only a user whom a check or handler had read before the login, as after `requireAuthentication`, stays signed in.
+To refuse a login, throw from `tokenCallback`. If you catch the error and go on, the request is as it was before the login: it has the user it had, or the one of its JWT, if any. The callback runs with the request signed in as the user, so what it injects or checks is of the new user.
 
 To sign a user in from your own code, use `login` with an `AuthToken` you have verified, for example with `AuthToken.validate`, or `loginById` with a user id. Both throw a 403 if the user doesn't exist. If the request already has a user, it keeps that user, and the new one applies from the next request.
 
@@ -228,7 +228,7 @@ An app has one `AngelAuth`, of one `User` type: a second one throws in `configur
 
 ### Logging out
 
-`logout` expires the `token` cookie, tells `onLogout` of the request's user, of its JWT, and redirects to `successRedirect` if you give one. No handler after it runs once it has redirected. Without a `successRedirect`, it goes on to the handlers after it, which answer the request; on a route of its own, it would answer 404. The request keeps its user for those handlers, but an `authenticate` after it checks the credentials sent, and its user is that of the next request.
+`logout` expires the `token` cookie, tells `onLogout` of the request's user, of its JWT, and redirects to `successRedirect` if you give one. No handler after it runs once it has redirected. Without a `successRedirect`, it goes on to the handlers after it, which answer the request; on a route of its own, it would answer 404. The request has no user after it, so read the user before; a login after it signs in the new one.
 
 ```dart
 app.post('/auth/logout', auth.logout(AngelAuthOptions(successRedirect: '/')));
@@ -277,7 +277,8 @@ app.authenticateViaPopup('/auth/google').listen((jwt) {
 
 - **`OPTIONS` is checked.** `requireAuthentication` and the role and permission checks let every `OPTIONS` request through, so a handler registered with `app.all` ran without a login. Now they answer a CORS preflight with an empty 204, and any other `OPTIONS` request needs a user who is allowed. Run `cors()` before the checks, as with `app.fallback(cors())`, so that preflights get their headers. If you have an `OPTIONS` handler of your own behind a check, move it before the check.
 - **Short-lived JWTs stay short-lived.** `POST /auth/token` gave every JWT the default lifespan. A JWT with a shorter `lifeSpan`, as set in a `tokenCallback`, now keeps it. One with a longer `lifeSpan` still gets the default, unless you raise `maxRenewedLifeSpan`.
-- **A refused login leaves no user.** Once a `tokenCallback` throws, every check in that request answers 401, even if you catch the error and the request came with a valid JWT. A request that tries another login after it is signed in from the next request.
+- **`logout` leaves no user.** Handlers after `logout` had the user who logged out. Now the request has none, and checks answer 401. Read the user in a handler before it, or listen to `onLogout`.
+- **A user in the app's container is no user of a request.** A singleton of your `User` type in `app.container`, such as a `Map` of settings, was taken for the user of every request, so that checks passed without a JWT. It no longer is. Tests that sign a user in so should register it in the container of the request, as in a middleware.
 - **`restrictToOwner` around another hooked service.** The read that checks the owner now goes through the inner service's hooks as the user's own, not as an internal call. If those hooks refuse the user a `read`, `modify`, `update` and `remove` of their own records are a 403: allow them to `read`, or put `restrictToOwner` on the inner service.
 
 ## Upgrading to 10.3.0

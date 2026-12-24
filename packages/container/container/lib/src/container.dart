@@ -334,6 +334,38 @@ class Container {
     return object;
   }
 
+  /// Whether this container itself has a singleton of the given type, as
+  /// opposed to a parent, or a factory: it runs none, as [make] would.
+  ///
+  /// One of [registerLazySingleton] counts once it is made.
+  bool hasSingleton<T>([Type? type]) =>
+      _current._singletons.containsKey(type ?? T);
+
+  /// Registers [object] as [registerSingleton] does, in place of the singleton
+  /// of the type that this container has, if any.
+  ///
+  /// One of a parent is not changed: this container, and its children, have
+  /// [object] instead, until [unregisterSingleton]. A factory of the type stays
+  /// too, and is not used until then.
+  ///
+  /// Returns [object].
+  T replaceSingleton<T>(T object, {Type? as}) {
+    _current._singletons.remove(as ?? (T == dynamic ? object.runtimeType : T));
+    return registerSingleton<T>(object, as: as);
+  }
+
+  /// Removes the singleton of the given type that this container has, and
+  /// returns whether it had one.
+  ///
+  /// One of a parent stays, and is what [make] gives then, as does a factory:
+  /// one of [registerLazySingleton] makes a new singleton when next asked.
+  bool unregisterSingleton<T>([Type? type]) {
+    var singletons = _current._singletons, t2 = type ?? T;
+    if (!singletons.containsKey(t2)) return false;
+    singletons.remove(t2);
+    return true;
+  }
+
   /// Finds a named singleton.
   ///
   /// In general, prefer using [registerSingleton] and [registerFactory].

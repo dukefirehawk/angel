@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:angel3_framework/angel3_framework.dart';
 
 import '../plugin.dart';
+import '../request_user.dart';
 import 'challenge.dart';
 import 'preflight.dart';
 
@@ -83,17 +84,18 @@ const _requireAuthentication = SecurityRequirement([
 Future<bool> _hasUser<User>(RequestContext req) async {
   var container = req.container;
   if (container == null) return false;
-  // After a login that was refused, a request has no user.
-  if (container.has<AngelAuth>() &&
-      container.make<AngelAuth>().isRefused(req)) {
-    return false;
+  var auth = container.has<AngelAuth>() ? container.make<AngelAuth>() : null;
+  var known = auth == null
+      ? registeredFor(req, User)
+      : auth.registeredUser(req, User);
+  if (known != null) return true;
+  if (auth is AngelAuth<User> && auth.userType == User) {
+    if (auth.isSignedIn(req)) return true;
+    if (auth.getJwt(req) == null) return false;
+    await auth.userOf(req);
+    return true;
   }
-  if (container.has<User>()) return true;
   if (!container.has<Future<User>>()) return false;
-  if (container.has<AngelAuth<User>>() &&
-      container.make<AngelAuth<User>>().getJwt(req) == null) {
-    return false;
-  }
   await container.makeAsync<User>();
   return true;
 }

@@ -6,7 +6,8 @@
 
 * **Breaking:** `requireAuthentication` and the role and permission checks no longer let every `OPTIONS` request through, which ran a handler of `app.all` without a login. A CORS preflight is answered with an empty `204`; any other `OPTIONS` request needs an allowed user. Run `cors()` before the checks, and put an `OPTIONS` handler of your own before them
 * **Breaking:** On a `HookedService` that wraps another, the hooks of the inner one see the request when `restrictToOwner` reads a record to check its owner, where they saw an internal call. A user who may not `read` there can no longer `modify`, `update` or `remove` their own records: allow them to `read`, or put `restrictToOwner` on the inner service. The hooks of a service inside a `service.map` still see an internal call
-* **Breaking:** Once a `tokenCallback` refuses a login by throwing, the request has no user: every check, `req.authorities` and `restrictToOwner` are a `401`, even if you catch the error and the request has a valid JWT. A later login in it counts from the next request. Only a user whom a check or handler had read before the login stays signed in
+* **Breaking:** `logout` leaves the request without a user: a handler after it that reads the user, and every check, gets a `401`, or fails, where it had the user who logged out. Read the user before `logout`
+* **Breaking:** A singleton of the `User` type in the container of the app is no longer taken for the user of every request, which passed checks and logins without a JWT. Register the user of a request in its own container, as tests may
 
 ### New in 10.4.0
 
@@ -18,13 +19,15 @@
 * **Roles of a registered user:** A user that a handler registered no longer gets the roles of another user's JWT, or of a token given to `login`: a check is a `401`
 * **Renewed JWTs:** `POST /auth/token` keeps the lifespan of a JWT shorter than `jwtLifeSpan`, where it became the default; a longer one still does. `authenticate`, for a user who is signed in already, does the same, and keeps the JWT's payload
 * **`exp` claims:** A JWT whose `exp` is before its `iat` is a `401`, where it was valid for ever, as is one whose `exp` is not a number
-* **Login after `logout`:** In the same request, `authenticate` checks the credentials, where it answered with the user who logged out. The request keeps that user; the new one is of the next request
+* **Refused logins:** A `tokenCallback` that throws leaves the request as it was before the login, if you catch the error: the refused user is no longer in its container, passes no check, and gets no `token` cookie of a `login` in the callback, nor is `onLogin` told of that
+* **Login after `logout`:** In the same request, `authenticate` checks the credentials, where it answered with the user who logged out, and the new user is of that request too
 * **The `token` cookie:** It lasts as long as its JWT, also if a `tokenCallback` changed the `lifeSpan`, and 400 days if only that JWT never expires. A login after a `logout`, or another login, in the same request sets it
 * **Deleted users:** A `deserializer` that throws a `404`, as the `read` of a service does, makes a JWT a `401`, and `login` and `loginById` a `403`
 * **Untyped `AngelAuth`:** A login with a `tokenCallback` no longer fails with a `500`, and a subclass of an untyped `AngelAuth` can be configured
 * **Payloads:** A JWT's payload may hold nested maps of any key type
 * **Local strategy:** `forceBasic` accepts Basic credentials without `allowBasic`
 * **`ExternalAuthOptions`:** Equal options have equal hash codes
+* **Dependencies:** Requires `angel3_container` 10.3.0
 
 ## 10.3.0
 
