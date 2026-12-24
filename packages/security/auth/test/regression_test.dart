@@ -266,11 +266,6 @@ void main() {
   });
 
   group('lifespan', () {
-    test('of an exp before iat is expired', () {
-      var token = AuthToken.fromMap({'sub': 'a', 'iat': 1700000000, 'exp': 0});
-      expect(token.isExpired(), isTrue);
-    });
-
     test('of an exp that is not a number is refused', () {
       for (var iat in [1700000000, '2026-01-01T00:00:00.000']) {
         expect(

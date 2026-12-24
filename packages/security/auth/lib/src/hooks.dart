@@ -25,6 +25,7 @@ import 'package:angel3_framework/angel3_framework.dart';
 import 'authorities.dart';
 import 'middleware/challenge.dart';
 import 'non_empty.dart';
+import 'plugin.dart';
 
 /// Requires the request's user to have one of [roles], of which there must
 /// be at least one.
@@ -295,7 +296,15 @@ Future<Object> _userIdOf<User>(
   if (container == null) {
     throw StateError('The request has no container, of its user.');
   }
-  var id = idOf(await container.makeAsync<User>());
+  User? user;
+  if (container.has<AngelAuth>()) {
+    var auth = container.make<AngelAuth>();
+    // The user of a login that was refused is not signed in.
+    if (auth.isRefused(req)) throw AngelHttpException.notAuthenticated();
+    // In a `tokenCallback`, the one that the roles are of, too.
+    if (auth.userLoggingIn(req) case User login) user = login;
+  }
+  var id = idOf(user ?? await container.makeAsync<User>());
   if (id == null) throw AngelHttpException.forbidden();
   return id;
 }

@@ -83,6 +83,11 @@ const _requireAuthentication = SecurityRequirement([
 Future<bool> _hasUser<User>(RequestContext req) async {
   var container = req.container;
   if (container == null) return false;
+  // After a login that was refused, a request has no user.
+  if (container.has<AngelAuth>() &&
+      container.make<AngelAuth>().isRefused(req)) {
+    return false;
+  }
   if (container.has<User>()) return true;
   if (!container.has<Future<User>>()) return false;
   if (container.has<AngelAuth<User>>() &&

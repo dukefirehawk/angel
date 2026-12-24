@@ -3,7 +3,6 @@ import 'dart:collection';
 import 'package:angel3_framework/angel3_framework.dart';
 
 import 'dart:convert';
-import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:logging/logging.dart';
@@ -95,7 +94,8 @@ class AuthToken {
   /// before 10.0.0, an ISO 8601 `iat` and a lifespan in milliseconds as
   /// `exp`, are read too.
   ///
-  /// Throws a [FormatException] for claims of the wrong types.
+  /// Throws a [FormatException] for claims of the wrong types, and for an
+  /// `exp` before `iat`.
   factory AuthToken.fromMap(Map<String, dynamic> data) {
     var sub = data['sub'];
     if (sub is! String) throw FormatException('Missing `sub` claim.');
@@ -112,13 +112,17 @@ class AuthToken {
     if (iat is String) {
       // Of a token issued before 10.0.0.
       issuedAt = DateTime.parse(iat);
-      lifeSpan = exp is num && exp != -1 ? max(0, exp) : -1;
+      lifeSpan = exp is num ? exp : -1;
     } else if (iat is num) {
       issuedAt = DateTime.fromMillisecondsSinceEpoch((iat * 1000).round());
-      // At least 0: an `exp` before `iat` is expired, not without an end.
-      lifeSpan = exp is num ? max(0, ((exp - iat) * 1000).round()) : -1;
+      lifeSpan = exp is num ? ((exp - iat) * 1000).round() : -1;
     } else {
       throw FormatException('Missing `iat` claim.');
+    }
+    // A lifespan below 0 would be one without an end, as is the -1 of a token
+    // issued before 10.0.0.
+    if (lifeSpan < 0 && exp != null && !(iat is String && exp == -1)) {
+      throw FormatException('The `exp` claim is before `iat`.');
     }
 
     return AuthToken(
