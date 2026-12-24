@@ -301,14 +301,15 @@ void main() {
       expect((await site.send('GET', '/admin', as: 'alice')).body, 'admin');
     });
 
-    test('OPTIONS passes, for CORS', () async {
+    test('OPTIONS is checked, as other methods are', () async {
       site.app.addRoute(
         'OPTIONS',
         '/preflight',
         (req, res) => 'preflight',
         middleware: [requireRole('admin')],
       );
-      var got = await site.send('OPTIONS', '/preflight');
+      expect((await site.send('OPTIONS', '/preflight')).status, 401);
+      var got = await site.send('OPTIONS', '/preflight', as: 'alice');
       expect(got.status, 200);
       expect(got.body, 'preflight');
     });

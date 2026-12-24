@@ -81,7 +81,12 @@ class ExternalAuthOptions {
   }
 
   @override
-  int get hashCode => hash4(clientId, clientSecret, redirectUri, scopes);
+  int get hashCode => hash4(
+    clientId,
+    clientSecret,
+    redirectUri,
+    const SetEquality<String>().hash(scopes),
+  );
 
   @override
   bool operator ==(other) =>

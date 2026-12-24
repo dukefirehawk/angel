@@ -134,7 +134,7 @@ Releases of single packages, listed in full in each package's `CHANGELOG.md`:
 
 ### Coming in the next release
 
-These changes are in this repository, but not on pub.dev yet. `angel3_framework` 10.5.0 and `angel3_auth` 10.3.0 have breaking changes: read the change logs of the [framework](packages/framework/CHANGELOG.md) and of [auth](packages/security/auth/CHANGELOG.md) before upgrading.
+These changes are in this repository, but not on pub.dev yet. `angel3_framework` 10.5.0 and `angel3_auth` 10.4.0 have breaking changes: read the change logs of the [framework](packages/framework/CHANGELOG.md) and of [auth](packages/security/auth/CHANGELOG.md) before upgrading.
 
 * Roles and permissions in `angel3_auth`, as with `requireRole`, `@RequireRole` and `restrictToOwner`
 * Framework: mounted apps start and close with the app they are mounted on, and annotations of your own can add a middleware to a controller

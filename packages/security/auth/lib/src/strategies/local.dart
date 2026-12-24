@@ -15,7 +15,8 @@ typedef LocalAuthVerifier<User> = FutureOr<User?> Function(
 );
 
 /// Authenticates a user of a username and password, of the form of the
-/// request, or, if [allowBasic], of an `Authorization: Basic` header.
+/// request, or, if [allowBasic] or [forceBasic], of an
+/// `Authorization: Basic` header.
 ///
 /// Of no user, it returns `null`, so that [AngelAuth.authenticate] tries
 /// its next strategy, or, of the last, answers a 401, or redirects to its
@@ -61,7 +62,7 @@ class LocalAuthStrategy<User> extends AuthStrategy<User> {
     User? verificationResult;
 
     // Basic, if allowed and sent; the fields of the body otherwise.
-    var basic = allowBasic
+    var basic = allowBasic || forceBasic
         ? _rgxBasic.firstMatch(req.headers?.value('authorization') ?? '')
         : null;
 

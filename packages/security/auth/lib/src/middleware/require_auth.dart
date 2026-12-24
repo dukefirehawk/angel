@@ -4,6 +4,7 @@ import 'package:angel3_framework/angel3_framework.dart';
 
 import '../plugin.dart';
 import 'challenge.dart';
+import 'preflight.dart';
 
 /// Forces Basic authentication over the requested resource, with the given [realm] name, if no JWT is present.
 ///
@@ -34,7 +35,14 @@ const _forceBasicAuth = SecurityRequirement([
 
 /// Restricts access to a resource via authentication: a request without a
 /// user, as with no JWT, or with one that is invalid or has expired, is a
-/// `401`, with `WWW-Authenticate: Bearer`. `OPTIONS` passes, for CORS.
+/// `401`, with `WWW-Authenticate: Bearer`.
+///
+/// A CORS preflight, which a browser sends without credentials, is answered
+/// with an empty `204`, and no handler after this runs: use `cors()` before
+/// this for its headers. Any other `OPTIONS` request needs a user.
+///
+/// Called with `throwError: false`, it answers no request, and returns
+/// whether it has a user.
 ///
 /// It is tagged with a [SecurityRequirement] of a `Bearer` JWT and a `401`,
 /// which documents of the API list. The JWT may also be sent in the `token`
@@ -45,7 +53,7 @@ RequestHandler requireAuthentication<User>() {
     ResponseContext res, {
     bool throwError = true,
   }) async {
-    if (req.method == 'OPTIONS') return true;
+    if (throwError && isPreflight(req)) return answerPreflight(res);
     try {
       if (await _hasUser<User>(req)) return true;
     } on AngelHttpException catch (e) {

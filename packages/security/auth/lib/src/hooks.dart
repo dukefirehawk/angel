@@ -188,6 +188,12 @@ restrictToOwner<User, Id, Data, T extends Service<Id, Data>>({
         var record = await event.service.read(event.id as Id, {
           for (var MapEntry(:key, :value) in event.params.entries)
             '$key': value,
+          // Of a service that this one wraps, whose hooks check the user too,
+          // as HookedService passes them on for the call itself.
+          if (event.service is HookedService) ...{
+            '__requestctx': event.request,
+            '__responsectx': event.response,
+          },
         });
         // No record, of a service that answers null, is a 404 as another's,
         // so that the IDs of records cannot be probed.

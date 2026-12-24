@@ -24,12 +24,12 @@ In your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  angel3_auth: ^10.3.0
+  angel3_auth: ^10.4.0
 ```
 
 ## Strategies
 
-- **Bundled.** `LocalAuthStrategy` checks a username and password, from the form or, with `allowBasic`, from an `Authorization: Basic` header.
+- **Bundled.** `LocalAuthStrategy` checks a username and password, from the form or, with `allowBasic` or `forceBasic`, from an `Authorization: Basic` header.
 - **Others.** Strategies such as OAuth2 ([`angel3_auth_client`](https://pub.dev/packages/angel3_auth_client)) and Twitter are separate packages on pub.
 
 ## Usage
@@ -129,7 +129,7 @@ app.get('/me', chain([
 
 ### Roles and permissions
 
-Routes, controllers and services can require roles or permissions of the user. The checks answer 401 without a user, and 403 to a user without the role or permission, whose body doesn't name it. They let `OPTIONS` through, for CORS preflight.
+Routes, controllers and services can require roles or permissions of the user. The checks answer 401 without a user, and 403 to a user without the role or permission, whose body doesn't name it. They answer a CORS preflight with an empty 204, so use `cors()` before them for its headers; any other `OPTIONS` request is checked like the rest.
 
 Give `AngelAuth` the roles of a user in one of two ways. The user type can implement `HasAuthorities`:
 
@@ -241,7 +241,7 @@ A JWT is not revoked. A copy of it stays valid until it expires.
 
 - **JWT lifetime.** A JWT expires after a day. Set `jwtLifeSpan`, in milliseconds, for another lifetime. `-1` means it never expires, and a warning is logged if you also give a fixed `jwtKey`.
 - **The JWT key.** Without a `jwtKey`, a random one is made on each start, so JWTs don't survive a restart and differ between instances. Give a fixed key from a secret to share them.
-- **Renewing.** `POST /auth/token` exchanges a JWT that is still valid for a new one. An expired JWT is renewed only within `reviveGracePeriod`, which is none by default. The user must still exist.
+- **Renewing.** `POST /auth/token` exchanges a JWT that is still valid for a new one of the same payload and lifespan, or of the default lifespan if it never expired. An expired JWT is renewed only within `reviveGracePeriod`, which is none by default. The user must still exist.
 - **The cookie.** The `token` cookie is `HttpOnly`, `Secure` and `SameSite=Lax`; change `SameSite` with `cookieSameSite`. It is set when a user logs in or a JWT is renewed, not for requests that use an `Authorization: Bearer` header. `logout` expires it.
 - **IP address.** With `enforceIp`, which is on by default, a JWT is refused when it is used from a different IP address than the one it was issued to.
 - **The query string.** A JWT in the query (`?token=`) is ignored unless `allowTokenInQuery` is `true`, because query strings end up in logs, browser history and `Referer` headers.
@@ -270,6 +270,11 @@ app.authenticateViaPopup('/auth/google').listen((jwt) {
   // Do something with the JWT
 });
 ```
+
+## Upgrading to 10.4.0
+
+- **`OPTIONS` is checked.** `requireAuthentication` and the role and permission checks let every `OPTIONS` request through, so a handler registered with `app.all` ran without a login. Now they answer a CORS preflight with an empty 204, and any other `OPTIONS` request needs a user who is allowed. Run `cors()` before the checks, as with `app.fallback(cors())`, so that preflights get their headers. If you have an `OPTIONS` handler of your own behind a check, move it before the check.
+- **Renewed JWTs keep their lifespan.** `POST /auth/token` gave every JWT the default lifespan. A JWT of a shorter or longer `lifeSpan`, as set in a `tokenCallback`, now keeps it.
 
 ## Upgrading to 10.3.0
 

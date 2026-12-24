@@ -106,7 +106,7 @@ Six functions in `src/middleware/require_authority.dart` return a `RequestHandle
 
 All six behave the same way:
 
-- `OPTIONS` passes, as with `requireAuthentication`, so that CORS preflight works.
+- A CORS preflight is answered with an empty `204`, as by `requireAuthentication`; any other `OPTIONS` request is checked. Until `angel3_auth` 10.4.0, every `OPTIONS` request passed.
 - Without a user: 401, with `WWW-Authenticate: Bearer`.
 - A user without the authority: 403.
 - Each is tagged with a `SecurityRequirement` that carries the roles (see the OpenAPI section).

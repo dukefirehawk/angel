@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'package:angel3_framework/angel3_framework.dart';
 
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:logging/logging.dart';
@@ -103,15 +104,19 @@ class AuthToken {
     var payload = pld is Map ? Map<String, dynamic>.from(pld) : null;
 
     var iat = data['iat'], exp = data['exp'];
+    if (exp != null && (exp is! num || !exp.isFinite)) {
+      throw FormatException('The `exp` claim is not a number.');
+    }
     DateTime issuedAt;
     num lifeSpan;
     if (iat is String) {
       // Of a token issued before 10.0.0.
       issuedAt = DateTime.parse(iat);
-      lifeSpan = exp is num ? exp : -1;
+      lifeSpan = exp is num && exp != -1 ? max(0, exp) : -1;
     } else if (iat is num) {
       issuedAt = DateTime.fromMillisecondsSinceEpoch((iat * 1000).round());
-      lifeSpan = exp is num ? ((exp - iat) * 1000).round() : -1;
+      // At least 0: an `exp` before `iat` is expired, not without an end.
+      lifeSpan = exp is num ? max(0, ((exp - iat) * 1000).round()) : -1;
     } else {
       throw FormatException('Missing `iat` claim.');
     }
@@ -213,7 +218,9 @@ dynamic _splay(dynamic value) {
   if (value is Iterable) {
     return value.map(_splay).toList();
   } else if (value is Map) {
-    return _splayify(value as Map<String, dynamic>);
+    return _splayify({
+      for (var MapEntry(:key, :value) in value.entries) '$key': value,
+    });
   } else {
     return value;
   }

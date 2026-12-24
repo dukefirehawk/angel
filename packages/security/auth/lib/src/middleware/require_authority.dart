@@ -7,14 +7,16 @@ import '../auth_token.dart';
 import '../authorities.dart';
 import '../non_empty.dart';
 import 'challenge.dart';
+import 'preflight.dart';
 
 final _log = Logger('angel3_auth');
 
 /// Requires the request's user to have [role]: of the [Authorities] that
 /// `AngelAuth` gives, with its role hierarchy.
 ///
-/// Like the other checks of this file: `OPTIONS` passes, for CORS; a request
-/// without a user, as with no JWT, or an invalid or expired one, is a `401`,
+/// Like the other checks of this file: a CORS preflight is answered with an
+/// empty `204`, as by `requireAuthentication`; any other request without a
+/// user, as with no JWT, or an invalid or expired one, is a `401`,
 /// with `WWW-Authenticate: Bearer`; a user without the authority is a `403`,
 /// whose body does not name it. It is tagged with a [SecurityRequirement]
 /// of a `Bearer` JWT and the roles, which documents of the API list.
@@ -97,7 +99,7 @@ RequestHandler _authorize(
     description: description,
   );
   return requirement.tag((RequestContext req, ResponseContext res) async {
-    if (req.method == 'OPTIONS') return true;
+    if (isPreflight(req)) return answerPreflight(res);
     var authorities = await _authoritiesOf(req, res);
     if (await test(req, authorities)) return true;
 
