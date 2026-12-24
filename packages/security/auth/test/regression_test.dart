@@ -39,13 +39,14 @@ typedef Got = ({
   HttpHeaders headers,
 });
 
-AngelAuth<User> newAuth({num? jwtLifeSpan}) {
+AngelAuth<User> newAuth({num? jwtLifeSpan, num? maxRenewedLifeSpan}) {
   var auth = AngelAuth<User>(
     jwtKey: 'key',
     serializer: (user) => user.id,
     // Throws a 404 of an unknown user, as the `read` of a service does.
     deserializer: (id) => users[id] ?? (throw AngelHttpException.notFound()),
     jwtLifeSpan: jwtLifeSpan,
+    maxRenewedLifeSpan: maxRenewedLifeSpan,
     enforceIp: false,
   );
   auth.strategies['local'] = LocalAuthStrategy(
@@ -484,5 +485,258 @@ void main() {
     );
     expect(options(['x', 'y']), options(['y', 'x']));
     expect(options(['x', 'y']).hashCode, options(['y', 'x']).hashCode);
+  });
+
+  group('the user and the token of a request stay together', () {
+    AngelAuth<dynamic> untyped() => AngelAuth<dynamic>(
+      jwtKey: 'key',
+      serializer: (user) => (user as User).id,
+      deserializer: (id) => User(id),
+      authoritiesOf: (user, token) => Authorities(roles: {(user as User).id}),
+      enforceIp: false,
+    )..strategies['local'] = LocalAuthStrategy((u, p) => User('$u'));
+
+    RequestHandler registers(String id) => (req, res) {
+      req.container!.registerSingleton<User>(users[id]!);
+      return true;
+    };
+
+    test('of an untyped AngelAuth, after loginById', () async {
+      var app = Angel();
+      var auth = untyped();
+      await app.configure(auth.configureServer);
+      Set<String>? roles;
+      app.get('/x', (RequestContext req, ResponseContext res) async {
+        await auth.loginById('admin', req, res);
+        roles = (await req.authorities).roles;
+        return req.container!.make<User>().id;
+      }, middleware: [requireRole('alice')]);
+      var got = await send(app, 'GET', '/x', cookie: jwtOf('alice'));
+      expect(got.body, '"alice"');
+      expect(roles, {'alice'});
+      // The new user is of the next request.
+      expect(tokenOf(got).userId, 'admin');
+    });
+
+    test('of an untyped AngelAuth, after authenticate', () async {
+      var app = Angel();
+      var auth = untyped();
+      await app.configure(auth.configureServer);
+      app.post(
+        '/login',
+        auth.authenticate('local'),
+        middleware: [requireRole('alice')],
+      );
+      var got = await send(
+        app,
+        'POST',
+        '/login',
+        cookie: jwtOf('alice'),
+        body: login('bob'),
+      );
+      // As of a typed one: a user who is signed in stays so.
+      expect(got.status, 200);
+      expect(tokenOf(got).userId, 'alice');
+    });
+
+    test(
+      'of an untyped AngelAuth, of a user that a handler registered',
+      () async {
+        var app = Angel();
+        await app.configure(untyped().configureServer);
+        app.get(
+          '/x',
+          (req, res) => 'secret',
+          middleware: [
+            registers('bob'),
+            requireAnyRole(['alice', 'bob']),
+          ],
+        );
+        var got = await send(app, 'GET', '/x', cookie: jwtOf('alice'));
+        expect(got.status, 401);
+        got = await send(app, 'GET', '/x', cookie: jwtOf('bob'));
+        expect(got.status, 200);
+      },
+    );
+
+    test('of an untyped AngelAuth, with a map in the app container', () async {
+      var app = Angel();
+      app.container.registerSingleton<dynamic>(<String, String>{'a': 'b'});
+      var auth = AngelAuth<dynamic>(
+        jwtKey: 'key',
+        serializer: (user) => user['id'] as String,
+        deserializer: (id) => <String, String>{'id': id},
+        authoritiesOf: (user, token) =>
+            Authorities(roles: {user['id'] as String}),
+        enforceIp: false,
+      );
+      await app.configure(auth.configureServer);
+      app.get('/x', (req, res) => 'ok', middleware: [requireRole('bob')]);
+      var got = await send(app, 'GET', '/x', cookie: jwtOf('bob'));
+      expect(got.status, 200);
+    });
+
+    for (var checked in [false, true]) {
+      test('after login of another user, checked before: $checked', () async {
+        var app = Angel();
+        var auth = AngelAuth<User>(
+          jwtKey: 'key',
+          serializer: (user) => user.id,
+          deserializer: (id) => users[id]!,
+          authoritiesOf: (user, token) => Authorities.fromClaims(token.payload),
+          enforceIp: false,
+        );
+        await app.configure(auth.configureServer);
+        app.get(
+          '/x',
+          (req, res) => 'secret',
+          middleware: [
+            registers('bob'),
+            if (checked) requireRole('editor'),
+            (RequestContext req, ResponseContext res) async {
+              var token = AuthToken(
+                userId: 'alice',
+                payload: {
+                  'roles': ['admin'],
+                },
+              );
+              await auth.login(token, req, res);
+              return true;
+            },
+            requireRole('admin'),
+          ],
+        );
+        var got = await send(
+          app,
+          'GET',
+          '/x',
+          cookie: checked
+              ? jwtOf(
+                  'bob',
+                  payload: {
+                    'roles': ['editor'],
+                  },
+                )
+              : null,
+        );
+        expect(got.status, checked ? 403 : 401);
+      });
+    }
+
+    test('of a registered user whose JWT it is', () async {
+      AuthToken? token;
+      app.post(
+        '/login',
+        auth.authenticate('local'),
+        middleware: [
+          registers('bob'),
+          requireRole('editor'),
+          (RequestContext req, ResponseContext res) {
+            token = req.container!.make<AuthToken>();
+            return true;
+          },
+        ],
+      );
+      var got = await send(
+        app,
+        'POST',
+        '/login',
+        cookie: jwtOf('bob', lifeSpan: 300000, payload: {'tenant': 'red'}),
+      );
+      expect(got.status, 200);
+      expect(token!.userId, 'bob');
+      expect(tokenOf(got).payload, {'tenant': 'red'});
+      expect(tokenOf(got).lifeSpan, closeTo(300000, 1));
+    });
+  });
+
+  group('a tokenCallback', () {
+    void loginWith(AngelAuthTokenCallback<User> callback) => app.post(
+      '/login',
+      auth.authenticate('local', AngelAuthOptions(tokenCallback: callback)),
+    );
+
+    test('may register the AuthToken', () async {
+      loginWith((req, res, token, user) {
+        req.container!.registerSingleton<AuthToken>(token);
+      });
+      var got = await send(app, 'POST', '/login', body: login('bob'));
+      expect(got.status, 200);
+    });
+
+    test('reads the AuthToken of the login, not of the old cookie', () async {
+      String? userId;
+      loginWith((req, res, token, user) async {
+        userId = (await req.container!.makeAsync<AuthToken>()).userId;
+      });
+      await send(
+        app,
+        'POST',
+        '/login',
+        cookie: jwtOf('alice'),
+        body: login('bob'),
+      );
+      expect(userId, 'bob');
+    });
+
+    test('may set a token cookie of its own', () async {
+      loginWith((req, res, token, user) {
+        res.cookies.add(
+          Cookie('token', 'mine')
+            ..path = '/api'
+            ..sameSite = SameSite.strict,
+        );
+      });
+      var got = await send(app, 'POST', '/login', body: login('bob'));
+      var cookie = got.cookies.singleWhere((c) => c.name == 'token');
+      expect(cookie.value, 'mine');
+      expect(cookie.path, '/api');
+      expect(cookie.sameSite, SameSite.strict);
+    });
+  });
+
+  test('the last of two logins in one request sets the cookie', () async {
+    app.post('/twice', (RequestContext req, ResponseContext res) async {
+      await auth.loginById('alice', req, res);
+      await auth.loginById('bob', req, res);
+      return 'ok';
+    });
+    expect(tokenOf(await send(app, 'POST', '/twice')).userId, 'bob');
+  });
+
+  group('the lifespan of a renewed JWT', () {
+    const hour = Duration(hours: 1);
+
+    Future<num> renewed({num? max, num lifeSpan = -1}) async {
+      var app = Angel();
+      var auth = newAuth(
+        jwtLifeSpan: hour.inMilliseconds,
+        maxRenewedLifeSpan: max,
+      );
+      await app.configure(auth.configureServer);
+      var got = await send(
+        app,
+        'POST',
+        '/auth/token',
+        cookie: jwtOf('bob', lifeSpan: lifeSpan),
+      );
+      return tokenOf(got).lifeSpan;
+    }
+
+    var month = (day * 30).inMilliseconds;
+
+    test('is at most jwtLifeSpan by default', () async {
+      expect(await renewed(lifeSpan: month), closeTo(hour.inMilliseconds, 1));
+    });
+
+    test('is at most maxRenewedLifeSpan', () async {
+      expect(await renewed(lifeSpan: month, max: month), closeTo(month, 1));
+      expect(
+        await renewed(lifeSpan: month, max: day.inMilliseconds),
+        closeTo(day.inMilliseconds, 1),
+      );
+      expect(await renewed(lifeSpan: month, max: -1), closeTo(month, 1));
+      expect(await renewed(max: 60000), closeTo(60000, 1));
+    });
   });
 }

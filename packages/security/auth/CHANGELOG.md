@@ -6,17 +6,21 @@
 
 * **Breaking:** `requireAuthentication` and the role and permission checks no longer let every `OPTIONS` request through, which ran a handler of `app.all` without a login. A CORS preflight is answered with an empty `204`; any other `OPTIONS` request needs an allowed user. Run `cors()` before the checks, and put an `OPTIONS` handler of your own before them
 
+### New in 10.4.0
+
+* **`maxRenewedLifeSpan`:** The longest lifespan of a renewed JWT, in milliseconds; `jwtLifeSpan` by default. Raise it to keep a longer `lifeSpan` that a `tokenCallback` sets, as for "remember me"
+
 ### Fixes in 10.4.0
 
 * **Roles during a login:** In a `tokenCallback`, `req.authorities` is of the user who signs in. It was of the user of the JWT the request came with, or a `401` without one
-* **Roles of a registered user:** A user that a handler registered no longer gets the roles of another user's JWT: a check is a `401`
-* **Renewed JWTs:** `POST /auth/token` keeps the lifespan of the JWT, where a short one became the default. `authenticate`, for a user who is signed in already, keeps the JWT's payload and lifespan. A JWT that never expires still gets the default lifespan
+* **Roles of a registered user:** A user that a handler registered no longer gets the roles of another user's JWT, or of a token given to `login`: a check is a `401`
+* **Renewed JWTs:** `POST /auth/token` keeps the lifespan of a JWT shorter than `jwtLifeSpan`, where it became the default; a longer one still does. `authenticate`, for a user who is signed in already, does the same, and keeps the JWT's payload
 * **`exp` claims:** A JWT whose `exp` is before its `iat` has expired, where it was valid for ever. One whose `exp` is not a number is a `401`
-* **The `token` cookie:** It lasts as long as its JWT, also if a `tokenCallback` changed the `lifeSpan`. A login after a `logout` in the same request sets it
+* **The `token` cookie:** It lasts as long as its JWT, also if a `tokenCallback` changed the `lifeSpan`. A login after a `logout`, or another login, in the same request sets it
 * **Deleted users:** A `deserializer` that throws a `404`, as the `read` of a service does, makes a JWT a `401`, and `login` and `loginById` a `403`
 * **Untyped `AngelAuth`:** A login with a `tokenCallback` no longer fails with a `500`, and a subclass of an untyped `AngelAuth` can be configured
 * **Payloads:** A JWT's payload may hold nested maps of any key type
-* **`restrictToOwner`:** On a `HookedService` that wraps another, the hooks of the inner one see the request when the owner is checked
+* **`restrictToOwner`:** On a `HookedService` that wraps another, the hooks of the inner one see the request when the owner is checked. Not so if the service is one of `service.map`
 * **Local strategy:** `forceBasic` accepts Basic credentials without `allowBasic`
 * **`ExternalAuthOptions`:** Equal options have equal hash codes
 

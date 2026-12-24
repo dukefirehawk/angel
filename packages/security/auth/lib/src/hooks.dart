@@ -97,6 +97,10 @@ HookedServiceEventListener<Id, Data, T> restrictToPermission<
 /// `angel3_websocket` sends every connected client of a `create`, `modify`,
 /// `update` or `remove`: filter those, as with a `ws:filter` of the service,
 /// or others' records reach every socket.
+///
+/// On a service of `service.map`, the hooks of the inner service see the read
+/// that checks the owner as a call without a request, which `allowInternal:
+/// false` refuses with a `403`: register this on the inner service there.
 HookedServiceEventListener<Id, Data, T>
 restrictToOwner<User, Id, Data, T extends Service<Id, Data>>({
   required String field,
