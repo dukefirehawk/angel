@@ -622,7 +622,8 @@ class AngelWebSocket {
     // query.
     if (untrusted) auth.ignoreRequestJwt(req);
     var isKnown = auth.currentUser(req) != null;
-    if (isKnown || await auth.findUser(req)) {
+    // Of a JWT that a handler read, it may be another still.
+    if (await auth.findUser(req)) {
       // Not of a user that a handler gave a token, as with signIn.
       if (isKnown && auth.currentToken(req) != null) return null;
       return untrusted

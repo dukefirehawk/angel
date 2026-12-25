@@ -261,6 +261,7 @@ class AngelAuth<User> {
     // for its user, as it may wait for this itself.
     appContainer.registerFactory<Future<AuthToken>>((container) async {
       var req = container.make<RequestContext>();
+      if (_sessionOfJwt(req) case var session?) return session.token;
       if (_userOfRequest(req) != null) return (await _sessionOf(req)).token;
       var result = await container.makeAsync<_AuthResult<User>>();
       return result.token;
@@ -345,25 +346,43 @@ class AngelAuth<User> {
   /// as that of a listener of a WebSocket.
   final Expando<bool> _foundNone = Expando('foundNone');
 
+  /// The requests whose `Future<User>` gave no user, which is not asked again
+  /// once they have the user of their JWT.
+  final Expando<bool> _hasNoOther = Expando('hasNoOther');
+
+  /// The session of [req], if its user is only that of the JWT it came with,
+  /// as once a handler read its [AuthToken]: a `Future<User>` that a handler
+  /// registered goes before it, and [findUser] has not asked it yet.
+  _Session<User>? _sessionOfJwt(RequestContext req) {
+    var session = _state(req)?.session;
+    if (session == null || !session.isOfJwt || _hasNoOther[req] == true) {
+      return null;
+    }
+    var known = _userOfRequest(req);
+    return known != null && identical(known.$1, session.owner) ? session : null;
+  }
+
   /// Finds the user of a `Future<User>` that a handler registered for [req],
   /// as by an API key, which goes before its JWT, and makes it that of the
-  /// request, as the checks and hooks do. Returns whether there is one: none of
-  /// `null`, or of a `401`, or one registered before a [logout]. Any other
-  /// error, as of a database that is down, is thrown.
+  /// request, as the checks and hooks do. None is of `null`, or of a `401`, or
+  /// one registered before a [logout]. Any other error, as of a database that
+  /// is down, is thrown. Returns whether the request has a user.
   ///
   /// A request that has a user already, as of a login, also one made meanwhile,
-  /// keeps it.
+  /// keeps it. That of its JWT, as once a handler read its [AuthToken], gives
+  /// way to the one found, and so does the JWT, if it is of another user.
   ///
   /// For code that reads [currentUser] before any check, as `angel3_websocket`
   /// does before it upgrades a request.
   Future<bool> findUser(RequestContext req) async {
-    if (isSignedIn(req)) return true;
+    var ofJwt = _sessionOfJwt(req);
+    if (ofJwt == null && isSignedIn(req)) return true;
     var before = _state(req);
     if (User == dynamic ||
         (isLoggedOut(req) && !_isRegisteredSince(req, Future<User>)) ||
         identical(Zone.current[_findingKey], req) ||
         !isRegisteredFor(req, Future<User>)) {
-      return false;
+      return ofJwt != null;
     }
     User? user;
     Future<User>? finding;
@@ -372,31 +391,68 @@ class AngelAuth<User> {
         () => req.container!.make<Future<User>>(),
         zoneValues: {_findingKey: req},
       );
-      if (_foundNone[found] == true) return false;
+      if (_foundNone[found] == true) return isSignedIn(req);
       user = await found;
     } on AngelHttpException catch (e) {
       if (e.statusCode != 401) rethrow;
     }
-    if (user == null && finding != null) _foundNone[finding] = true;
-    // Meanwhile, as by a login, whose token would be of another user; but not
-    // of the JWT, which the `Future<User>` may have read itself.
-    if (_userOfRequest(req) case (var known,)) {
-      var session = _state(req)?.session;
-      var isOfJwt =
-          session != null && session.isOfJwt && identical(session.owner, known);
-      if (!isOfJwt) return true;
+    if (user == null) {
+      if (finding != null) _foundNone[finding] = true;
+      _hasNoOther[req] = true;
+      return isSignedIn(req);
     }
-    if (user == null) return false;
+    // Of the JWT, which the `Future<User>` may have read itself.
+    var isSame = false;
+    if (_sessionOfJwt(req) case var session?) {
+      isSame = await serializer(user) == session.token.userId;
+    }
+    // Got another meanwhile, as by a login, whose token would be of another
+    // user.
+    ofJwt = _sessionOfJwt(req);
+    if (ofJwt == null && isSignedIn(req)) return true;
     // Logged out meanwhile: it is of before that.
     if (isLoggedOut(req) && !identical(_state(req), before)) return false;
     req.container!.replaceSingleton<User>(user, overridable: true);
+    if (ofJwt != null) _leaveJwt(req, user, ofJwt, isSame: isSame);
     return true;
+  }
+
+  /// Makes [user], that [findUser] found, the one of the session of the JWT of
+  /// [req], [ofJwt], or ends that session, if the JWT is not of the same one:
+  /// its token, roles and expiry are not of [user].
+  void _leaveJwt(
+    RequestContext req,
+    User user,
+    _Session<User> ofJwt, {
+    required bool isSame,
+  }) {
+    var container = req.container!, login = _state(req)?.login;
+    if (isSame) {
+      container.replaceSingleton<_State<User>>(
+        _State(_Session(user, user, ofJwt.token), login: login),
+      );
+      return;
+    }
+    container.replaceSingleton<_State<User>>(
+      _State(null, login: login, isLoggedOut: false),
+    );
+    if (identical(_tokenIn(container), ofJwt.token)) {
+      container.unregisterSingleton<AuthToken>();
+      // One of a scope around this.
+      if (isRegisteredFor(req, AuthToken)) {
+        container.replaceFactory<AuthToken>(
+          (_) => throw AngelHttpException.notAuthenticated(),
+        );
+      }
+    }
+    // A factory would read the JWT again, which does not count now.
+    _replaceFutureUser(req);
+    _sessionChanged(req);
   }
 
   /// The user of [req], of its JWT if it has none yet, or a 401.
   @internal
   Future<User> userOf(RequestContext req) async {
-    if (_userOfRequest(req) case (var user,)) return user;
     if (await findUser(req)) {
       if (_userOfRequest(req) case (var user,)) return user;
     }
@@ -466,7 +522,7 @@ class AngelAuth<User> {
   /// the JWT it came with does not count.
   bool isLoggedOut(RequestContext req) {
     var state = _state(req);
-    return state != null && state.session == null;
+    return state != null && state.isLoggedOut;
   }
 
   /// Makes [user] and [token] those of [req], in place of any it has, also
@@ -838,7 +894,9 @@ class AngelAuth<User> {
   Future<_Session<User>> _sessionOf(RequestContext req) async {
     var container = req.container!;
     var known = _userOfRequest(req);
-    if (known == null && await findUser(req)) known = _userOfRequest(req);
+    if ((known == null || _sessionOfJwt(req) != null) && await findUser(req)) {
+      known = _userOfRequest(req);
+    }
 
     // The session, unless the request has got another user since, as a
     // WebSocket that signs in.
@@ -1382,7 +1440,9 @@ class AngelAuth<User> {
   Future<User?> _userToLogOut(RequestContext req) async {
     var container = req.container;
     if (container == null) return null;
-    if (_userOfRequest(req) case (var user,)) return user;
+    if (_sessionOfJwt(req) == null) {
+      if (_userOfRequest(req) case (var user,)) return user;
+    }
     try {
       if (await findUser(req)) return _userOfRequest(req)?.$1;
       // As requireAuthentication: of an app that this did not configure, or a
@@ -1487,7 +1547,8 @@ class _StoredAuthorities<User> {
   _StoredAuthorities(this.owner, this.user, this.token, this.authorities);
 }
 
-/// Whom a request is signed in as, or `null`, once it is logged out.
+/// Whom a request is signed in as, or `null`, once it is logged out, or its JWT
+/// does not count.
 class _State<User> {
   final _Session<User>? session;
 
@@ -1495,7 +1556,12 @@ class _State<User> {
   /// if any: the [session] may be another since, or none, of that callback.
   final _Session<User>? login;
 
-  _State(this.session, {this.login});
+  /// Whether it has no [session] since a logout, and not since its user was
+  /// found to be another than that of its JWT.
+  final bool isLoggedOut;
+
+  _State(this.session, {this.login, bool isLoggedOut = true})
+    : isLoggedOut = isLoggedOut && session == null;
 }
 
 /// The [owner] of a request, with the [token] that is theirs. The [user] is

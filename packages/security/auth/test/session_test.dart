@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io' show Cookie;
 
 import 'package:angel3_auth/angel3_auth.dart';
+import 'package:angel3_container/angel3_container.dart' show Container;
 import 'package:angel3_framework/angel3_framework.dart';
 import 'package:test/test.dart';
 
@@ -1333,6 +1334,259 @@ void main() {
       expect(errors, isEmpty);
       // Of both changes, each with the user of then.
       expect(told, ['bob', 'bob']);
+    });
+  });
+
+  group('a Future of a user, beside a JWT of another,', () {
+    late AngelAuth<User> auth;
+    late int asked;
+    late List<String> out;
+
+    /// What [handler] gives, of a request of a JWT of bob, and a `Future<User>`
+    /// of [id], or that is a 401 of `null`, which [reads] the JWT first.
+    Future<Object?> run(
+      String? id,
+      Future<Object?> Function(RequestContext req, ResponseContext res)
+      handler, {
+      bool reads = false,
+      bool isFactory = false,
+      Map<String, Object?> payload = const {
+        'roles': ['of the JWT'],
+      },
+    }) async {
+      var app = Angel();
+      asked = 0;
+      out = [];
+      auth = AngelAuth<User>(
+        jwtKey: 'key',
+        serializer: (user) => user.id,
+        deserializer: (id) => users[id]!,
+        authoritiesOf: (user, token) => Authorities.fromClaims(token.payload),
+        enforceIp: false,
+      );
+      await app.configure(auth.configureServer);
+      auth.onLogout.listen((user) => out.add(user.id));
+      Future<User> find(Container container) async {
+        asked++;
+        if (reads) await container.makeAsync<AuthToken>();
+        return id == null
+            ? throw AngelHttpException.notAuthenticated()
+            : id == 'down'
+            ? throw AngelHttpException.unavailable()
+            : User(id);
+      }
+
+      app.get('/', (RequestContext req, ResponseContext res) {
+        isFactory
+            ? req.container!.registerFactory<Future<User>>(find)
+            : req.container!.registerLazySingleton<Future<User>>(find);
+        return handler(req, res);
+      });
+      var jwt = AuthToken(userId: 'bob', payload: {...payload});
+      var got = await send(
+        app,
+        'GET',
+        '/',
+        cookie: jwt.serialize(auth.hmac),
+      ).timeout(const Duration(seconds: 5));
+      expect(got.status, 200, reason: got.body);
+      return json.decode(got.body);
+    }
+
+    Future<Object?> of(FutureOr<Object?> Function() get) async {
+      try {
+        return switch (await get()) {
+          AuthToken token => token.userId,
+          User user => user.id,
+          Authorities authorities => authorities.roles.join(),
+          var other => other,
+        };
+      } on AngelHttpException catch (e) {
+        return e.statusCode;
+      }
+    }
+
+    Future<Object?> token(RequestContext req) =>
+        of(() => req.container!.makeAsync<AuthToken>());
+
+    /// The user, the token and the roles of [req], as handlers get them.
+    Future<List<Object?>> all(RequestContext req) async => [
+      await of(() => req.container!.makeAsync<User>()),
+      await of(() => req.container!.make<Future<User>>()),
+      auth.currentUser(req)?.id,
+      auth.currentToken(req)?.userId,
+      await token(req),
+      await of(() => req.authorities),
+    ];
+
+    Future<Object?> ownerOf(RequestContext req, ResponseContext res) async {
+      var posts = HookedService(MapService());
+      for (var by in ['alice', 'bob']) {
+        await posts.create(<String, dynamic>{'by': by});
+      }
+      posts.beforeAll(restrictToOwner(field: 'by', idOf: (User u) => u.id));
+      var found = await posts.index({
+        '__requestctx': req,
+        '__responsectx': res,
+      });
+      return (found.single as Map)['by'];
+    }
+
+    var checks =
+        <String, Future<Object?> Function(RequestContext, ResponseContext)>{
+          'requireAuthentication': (req, res) async {
+            expect(await requireAuthentication<User>()(req, res), isTrue);
+            return auth.currentUser(req)?.id;
+          },
+          'forceBasicAuth': (req, res) async {
+            expect(await forceBasicAuth<User>()(req, res), isTrue);
+            return auth.currentUser(req)?.id;
+          },
+          'a role check': (req, res) async {
+            await of(() => req.authorities);
+            return auth.currentUser(req)?.id;
+          },
+          'findUser': (req, res) async {
+            await auth.findUser(req);
+            return auth.currentUser(req)?.id;
+          },
+          'an owner hook': ownerOf,
+        };
+
+    for (var MapEntry(key: name, value: check) in checks.entries) {
+      for (var reads in [false, true]) {
+        test('is the user of $name${reads ? ', if it reads the JWT' : ''}, '
+            'also once the token was read', () async {
+          for (var isFirst in [false, true]) {
+            for (var isFactory in [false, true]) {
+              var got = await run(
+                'alice',
+                (req, res) async {
+                  if (isFirst) expect(await token(req), 'bob');
+                  return [await check(req, res), ...await all(req)];
+                },
+                reads: reads,
+                isFactory: isFactory,
+              );
+              expect(got, [
+                'alice',
+                'alice',
+                'alice',
+                'alice',
+                null,
+                401,
+                401,
+              ], reason: 'token first: $isFirst, a factory: $isFactory');
+            }
+          }
+        });
+      }
+
+      // It does not read the JWT.
+      if (name == 'findUser') continue;
+      test('that is a 401 leaves the user of the JWT to $name', () async {
+        for (var isFirst in [false, true]) {
+          var got = await run(null, (req, res) async {
+            if (isFirst) await token(req);
+            var by = await check(req, res);
+            for (var again in checks.values) {
+              await again(req, res);
+            }
+            return [
+              by,
+              auth.currentUser(req)?.id,
+              auth.currentToken(req)?.userId,
+              await token(req),
+              await of(() => req.authorities),
+            ];
+          }, isFactory: true);
+          expect(got, ['bob', 'bob', 'bob', 'bob', 'of the JWT']);
+          // Not by each check.
+          expect(asked, lessThan(3), reason: 'token first: $isFirst');
+        }
+      });
+    }
+
+    test('of the user of the JWT keeps its token and roles', () async {
+      for (var reads in [false, true]) {
+        for (var isFirst in [false, true]) {
+          var got = await run('bob', (req, res) async {
+            if (isFirst) await token(req);
+            await requireAuthentication<User>()(req, res);
+            // The object of the Future, not that of the deserializer.
+            expect(auth.currentUser(req), isNot(same(users['bob'])));
+            return [
+              auth.currentUser(req)?.id,
+              await token(req),
+              await of(() => req.authorities),
+              auth.currentToken(req)?.userId,
+            ];
+          }, reads: reads);
+          expect(got, ['bob', 'bob', 'of the JWT', 'bob']);
+        }
+      }
+    });
+
+    test('that fails is an error, also once the token was read', () async {
+      var got = await run('down', (req, res) async {
+        await token(req);
+        return [
+          await of(() => requireAuthentication<User>()(req, res)),
+          await of(() => req.authorities),
+        ];
+      });
+      expect(got, [503, 503]);
+    });
+
+    test('is the one that is logged out', () async {
+      for (var isFirst in [false, true]) {
+        var got = await run('alice', (req, res) async {
+          if (isFirst) await token(req);
+          await auth.logout()(req, res);
+          return all(req);
+        });
+        expect(got, [401, 401, null, null, 401, 401]);
+        await pumpEventQueue();
+        expect(out, ['alice']);
+      }
+    });
+
+    test('may be read by a handler itself, once the token was', () async {
+      var got = await run('alice', (req, res) async {
+        await token(req);
+        return [
+          await of(() => req.container!.make<Future<User>>()),
+          await token(req),
+          await of(() => requireAuthentication<User>()(req, res)),
+          auth.currentUser(req)?.id,
+        ];
+      }, reads: true);
+      expect(got, ['alice', 'bob', true, 'alice']);
+    });
+
+    test('of a scope is of that scope', () async {
+      var got = await run('alice', (req, res) async {
+        await token(req);
+        return [
+          ...await req.container!.runScoped(() async {
+            await auth.findUser(req);
+            return all(req);
+          }),
+          auth.currentUser(req)?.id,
+          auth.currentToken(req)?.userId,
+        ];
+      });
+      expect(got, ['alice', 'alice', 'alice', null, 401, 401, 'bob', 'bob']);
+    });
+
+    test('gives way to a login that came between', () async {
+      var got = await run('alice', (req, res) async {
+        await requireAuthentication<User>()(req, res);
+        await auth.logout()(req, res);
+        await auth.login(AuthToken(userId: 'bob'), req, res);
+        return [await auth.findUser(req), auth.currentUser(req)?.id];
+      }, reads: true);
+      expect(got, [true, 'bob']);
     });
   });
 

@@ -553,6 +553,40 @@ void signIns<U>(String kind) => group('$kind:', () {
       }
     });
 
+    test('beside a JWT of another is the user, whatever read it', () async {
+      for (var (readsItself, readBefore) in [
+        (true, false),
+        (false, true),
+        (true, true),
+      ]) {
+        app = Angel();
+        await http.close();
+        http = AngelHttp(app, useZone: false);
+        sockets = AngelWebSocket(app);
+        await start([
+          (req, res) async {
+            req.container!.registerLazySingleton<Future<User>>((c) async {
+              if (readsItself) await c.makeAsync<AuthToken>();
+              return User('a');
+            });
+            if (readBefore) await req.container!.makeAsync<AuthToken>();
+            return true;
+          },
+        ]);
+        var (socket, signIn) = await connect({
+          'authorization': 'Bearer ${jwtOf('b', lifeSpan: 1000)}',
+        });
+        expect(userOf(socket), 'a');
+        expect(auth.currentToken(socket.request), isNull);
+        expect(await signIn('b'), 409);
+        // Not of the JWT of b.
+        expect(await closes(socket), isFalse);
+        // As any that was signed in before its upgrade, without a JWT.
+        expect(await signIn('a'), 409);
+        expect(userOf(socket), 'a');
+      }
+    });
+
     test('may be none', () async {
       await startWith(null);
       var (socket, signIn) = await connect({

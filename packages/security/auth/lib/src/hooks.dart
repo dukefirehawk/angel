@@ -302,8 +302,11 @@ Future<Object> _userIdOf<User>(
   }
   // The one that the roles of the request are of.
   var auth = container.has<AngelAuth>() ? container.make<AngelAuth>() : null;
+  // One of its own type is found with userOf, below.
   var known = auth == null
       ? registeredFor(req, User)
+      : auth.userType == User
+      ? null
       : auth.registeredUser(req, User);
   var user = known?.$1;
   if (user == null &&
