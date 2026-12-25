@@ -4,7 +4,7 @@
 
 ### New in 10.3.0
 
-* **Replacing singletons:** `Container.replaceSingleton` registers a singleton in place of the one a container has, `unregisterSingleton` removes it, and `hasSingleton` tells whether the container itself has one. They never change a parent: in a scope of `runScoped`, they end with it. `angel3_auth` 10.4.0 needs them
+* **Replacing singletons:** `Container.replaceSingleton` registers a singleton in place of the one a container has, `unregisterSingleton` removes it, and `hasSingleton` tells whether the container itself has one. They never change a parent: in a scope of `runScoped`, they end with it. With `overridable: true`, `registerSingleton` may replace the new one, which `isOverridable` tells. `angel3_auth` 10.4.0 needs them
 * **`hasBelow`:** `Container.hasBelow` tells whether a type is registered in a container or its parents, up to a given one. It tells what is registered for a request from what the app gives every request. `angel3_auth` 10.4.0 needs it
 
 ### Fixes in 10.3.0

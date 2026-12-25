@@ -35,12 +35,15 @@ class WebSockets extends BaseWebSocketClient {
 
   @override
   Future<WebSocketChannel> getConnectedWebSocket() async {
+    var jwt = jwtOnUpgrade;
     var socket = await WebSocket.connect(
       websocketUri.toString(),
-      headers: authToken?.isNotEmpty == true
-          ? {'Authorization': 'Bearer $authToken'}
-          : {},
+      headers: jwt == null ? {} : {'Authorization': 'Bearer $jwt'},
     );
     return IOWebSocketChannel(socket);
   }
+
+  @override
+  bool isRefusedJwt(Object error) =>
+      error is WebSocketException && error.httpStatusCode == 401;
 }

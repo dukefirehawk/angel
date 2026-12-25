@@ -21,12 +21,15 @@
 library;
 
 import 'package:angel3_framework/angel3_framework.dart';
+import 'package:logging/logging.dart';
 
 import 'authorities.dart';
 import 'middleware/challenge.dart';
 import 'non_empty.dart';
 import 'plugin.dart';
 import 'request_user.dart';
+
+final _log = Logger('AngelAuth');
 
 /// Requires the request's user to have one of [roles], of which there must
 /// be at least one.
@@ -302,8 +305,27 @@ Future<Object> _userIdOf<User>(
   var known = auth == null
       ? registeredFor(req, User)
       : auth.registeredUser(req, User);
-  var user = known?.$1 ?? await auth?.userOf(req);
-  var id = idOf(user is User ? user : await container.makeAsync<User>());
+  var user = known?.$1;
+  if (user == null &&
+      (auth == null || auth.userType != User) &&
+      container.has<Future<User>>()) {
+    // Of a type that the app finds itself, as by an API key, whatever the
+    // AngelAuth: as requireAuthentication does.
+    user = await container.make<Future<User>>();
+  }
+  user ??= await auth?.userOf(req);
+  // Not one of the container of the app, which is of no request.
+  if (user is! User) {
+    if (user != null) {
+      _log.warning(
+        'The user of the request is a ${user.runtimeType}, not a $User, which '
+        'a hook reads: give its idOf the user type of AngelAuth, or register '
+        'a Future<$User>.',
+      );
+    }
+    throw AngelHttpException.notAuthenticated();
+  }
+  var id = idOf(user);
   if (id == null) throw AngelHttpException.forbidden();
   return id;
 }

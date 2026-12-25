@@ -3,12 +3,27 @@ import 'package:angel3_framework/angel3_framework.dart';
 /// The value registered for [req] as [type], as its user, if any: not one of
 /// the container of its app, or of an app it is mounted on, as a `Map` of
 /// settings, which is of every request. A factory there does not run, and what
-/// it made for [req] earlier, as a lazy singleton, does not count.
-(Object?,)? registeredFor(RequestContext req, Type type) {
-  var container = req.container;
-  if (container == null || !container.has(type)) return null;
-  for (var app = req.app; app != null; app = app.parent) {
-    if (!container.hasBelow(app.container, type)) return null;
+/// it made for [req] earlier, as a lazy singleton, does not count. Nor does
+/// `null`, as a handler may register for a request without a user, nor a
+/// factory of the request that throws a `401`, as without a session.
+(Object,)? registeredFor(RequestContext req, Type type) {
+  if (!isRegisteredFor(req, type)) return null;
+  Object? value;
+  try {
+    value = req.container!.make(type);
+  } on AngelHttpException catch (e) {
+    if (e.statusCode != 401) rethrow;
   }
-  return (container.make(type),);
+  return value == null ? null : (value,);
+}
+
+/// Whether a value, or `null`, is registered for [req] as [type], as
+/// [registeredFor] reads it.
+bool isRegisteredFor(RequestContext req, Type type) {
+  var container = req.container;
+  if (container == null || !container.has(type)) return false;
+  for (var app = req.app; app != null; app = app.parent) {
+    if (!container.hasBelow(app.container, type)) return false;
+  }
+  return true;
 }

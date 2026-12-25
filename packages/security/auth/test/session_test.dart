@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:angel3_auth/angel3_auth.dart';
 import 'package:angel3_framework/angel3_framework.dart';
 import 'package:test/test.dart';
@@ -8,6 +11,12 @@ const users = {
   'alice': User('alice', {'admin'}),
   'bob': User('bob', {'editor'}, {'posts:write'}),
 };
+
+/// A caller that an app finds itself, as by an API key.
+class ApiClient {
+  final String id;
+  ApiClient(this.id);
+}
 
 /// The user and the roles of a request over logins, logouts, refused logins
 /// and the actions of a socket, of a typed and an untyped [AngelAuth].
@@ -152,6 +161,318 @@ void main() {
       expect(got.body, '{"id":"alice"}');
     });
   }
+
+  group('a user registered as null', () {
+    late Angel app;
+    late AngelAuth<User?> auth;
+
+    setUp(() async {
+      app = Angel();
+      auth = AngelAuth<User?>(
+        jwtKey: 'key',
+        serializer: (user) => user!.id,
+        deserializer: (id) => users[id],
+        enforceIp: false,
+      );
+      auth.strategies['local'] = LocalAuthStrategy<User?>(
+        (username, password) => password == 'right' ? users[username] : null,
+      );
+      await app.configure(auth.configureServer);
+      app
+        ..fallback((req, res) {
+          req.container!.registerSingleton<User?>(null);
+          return true;
+        })
+        ..get(
+          '/user',
+          (RequestContext req, res) => req.container!.make<User?>(),
+          middleware: [requireAuthentication<User?>()],
+        )
+        ..post('/login', auth.authenticate('local'))
+        ..post('/refused', (RequestContext req, ResponseContext res) async {
+          var refused = auth.authenticate(
+            'local',
+            AngelAuthOptions(
+              tokenCallback: (req, res, token, user) =>
+                  throw AngelHttpException.forbidden(),
+            ),
+          );
+          await expectLater(
+            () => refused(req, res),
+            throwsA(isA<AngelHttpException>()),
+          );
+          return '${req.container!.has<User?>()} '
+              '${req.container!.make<User?>()}';
+        });
+    });
+
+    test('is no user', () async {
+      expect((await send(app, 'GET', '/user')).status, 401);
+      var jwt = AuthToken(userId: 'bob').serialize(auth.hmac);
+      var got = await send(app, 'GET', '/user', cookie: jwt);
+      expect(got.body, '{"id":"bob"}');
+    });
+
+    test('signs in with a password', () async {
+      var got = await send(app, 'POST', '/login', body: login('bob'));
+      expect(got.status, 200);
+      expect(AuthToken.parse(got.cookies.single.value).userId, 'bob');
+      got = await send(app, 'POST', '/login', body: login('bob', 'wrong'));
+      expect(got.status, 401);
+    });
+
+    test('stays registered after a refused login', () async {
+      var got = await send(app, 'POST', '/refused', body: login('bob'));
+      expect(got.body, '"true null"');
+    });
+  });
+
+  group('owner hooks of a user that the app finds itself', () {
+    late Angel app;
+    late AngelAuth<User> auth;
+
+    setUp(() async {
+      app = Angel();
+      auth = AngelAuth<User>(
+        jwtKey: 'key',
+        serializer: (user) => user.id,
+        deserializer: (id) => users[id]!,
+        enforceIp: false,
+      );
+      await app.configure(auth.configureServer);
+      app.container.registerFactory<Future<ApiClient>>((container) async {
+        var key = container.make<RequestContext>().headers!.value('x-key');
+        if (key == null) throw AngelHttpException.notAuthenticated();
+        return ApiClient(key);
+      });
+      var records = app.use('/records', MapService()) as HookedService;
+      records
+        ..beforeAll(
+          restrictToOwner(field: 'client', idOf: (ApiClient c) => c.id),
+        )
+        ..beforeCreated.listen(
+          associateCurrentUser(field: 'client', idOf: (ApiClient c) => c.id),
+        );
+      await records.create(<String, dynamic>{'client': 'other'});
+    });
+
+    for (var signedIn in [false, true]) {
+      test('read it, ${signedIn ? 'also with' : 'without'} a JWT', () async {
+        var headers = {
+          'x-key': 'mine',
+          if (signedIn)
+            'authorization':
+                'Bearer ${AuthToken(userId: 'bob').serialize(auth.hmac)}',
+        };
+        var got = await send(
+          app,
+          'POST',
+          '/records',
+          headers: headers,
+          body: {'a': 1},
+        );
+        expect(got.status, 201);
+        got = await send(app, 'GET', '/records', headers: headers);
+        expect(got.status, 200);
+        expect(got.body, contains('"client":"mine"'));
+        expect(got.body, isNot(contains('other')));
+        headers.remove('x-key');
+        got = await send(app, 'GET', '/records', headers: headers);
+        expect(got.status, 401);
+      });
+    }
+  });
+
+  group('a request that a handler signs in', () {
+    late Angel app;
+    late AngelAuth<User> auth;
+
+    setUp(() async {
+      app = Angel();
+      auth = AngelAuth<User>(
+        jwtKey: 'key',
+        serializer: (user) => user.id,
+        deserializer: (id) => users[id]!,
+        enforceIp: false,
+      );
+      auth.strategies['local'] = LocalAuthStrategy(
+        (username, password) => users[username],
+      );
+      await app.configure(auth.configureServer);
+    });
+
+    /// Runs [body], as a handler of a request signed in as `alice`.
+    Future<void> signedIn(
+      Future<void> Function(RequestContext req, ResponseContext res) body,
+    ) async {
+      app.post('/', (RequestContext req, ResponseContext res) async {
+        auth.signIn(req, AuthToken(userId: 'alice'), users['alice']!);
+        await body(req, res);
+        return 'ok';
+      });
+      var got = await send(app, 'POST', '/', body: login('bob'));
+      expect(got.body, '"ok"');
+    }
+
+    test('has no token in a scope that logged it out', () async {
+      await signedIn((req, res) async {
+        var container = req.container!;
+        await container.runScoped(() async {
+          await auth.logout()(req, res);
+          expect(auth.isLoggedOut(req), isTrue);
+          expect(auth.currentUser(req), isNull);
+          expect(auth.currentToken(req), isNull);
+          // Of a user registered since, but not of the token before.
+          container.registerSingleton<User>(users['alice']!);
+          await expectLater(
+            () => req.authorities,
+            throwsA(isA<AngelHttpException>()),
+          );
+          var own = container.registerSingleton<AuthToken>(
+            AuthToken(userId: 'alice'),
+          );
+          expect(auth.currentToken(req), same(own));
+          expect((await req.authorities).roles, {'admin'});
+        });
+        expect(auth.currentToken(req)!.userId, 'alice');
+      });
+    });
+
+    test('lets handlers register their own after a refused login', () async {
+      await signedIn((req, res) async {
+        var refused = auth.authenticate(
+          'local',
+          AngelAuthOptions(
+            tokenCallback: (req, res, token, user) =>
+                throw AngelHttpException.forbidden(),
+          ),
+        );
+        await expectLater(
+          () => refused(req, res),
+          throwsA(isA<AngelHttpException>()),
+        );
+        expect(auth.currentUser(req), users['alice']);
+        req.container!
+          ..registerSingleton<User>(const User('alice'))
+          ..registerSingleton<AuthToken>(AuthToken(userId: 'alice'));
+      });
+    });
+
+    test('tells each listener of a change that a listener makes', () async {
+      var told = <String?>[], errors = <Object>[];
+      runZonedGuarded(() {
+        auth.onSessionChange.listen((req) {
+          if (auth.currentUser(req)?.id == 'alice') {
+            auth.signIn(req, AuthToken(userId: 'bob'), users['bob']!);
+          }
+        });
+        auth.onSessionChange.listen(
+          (req) => told.add(auth.currentToken(req)?.userId),
+        );
+      }, (e, st) => errors.add(e));
+      await signedIn((req, res) async {
+        expect(auth.currentUser(req), users['bob']);
+      });
+      expect(errors, isEmpty);
+      // Of both changes, each with the user of then.
+      expect(told, ['bob', 'bob']);
+    });
+  });
+
+  for (var type in ['none', 'of another type']) {
+    test(
+      'owner hooks take no user of the app, with an AngelAuth $type',
+      () async {
+        var app = Angel();
+        app.container.registerSingleton<User>(const User('guest'));
+        var auth = AngelAuth<Map<String, String>>(
+          jwtKey: 'key',
+          serializer: (user) => user['id']!,
+          deserializer: (id) => {'id': id},
+          enforceIp: false,
+        );
+        if (type != 'none') await app.configure(auth.configureServer);
+        app.fallback((req, res) {
+          if (req.headers!.value('x-user') case var id?) {
+            req.container!.registerSingleton<User>(User(id));
+          }
+          return true;
+        });
+        var posts = app.use('/posts', MapService()) as HookedService;
+        posts
+          ..beforeAll(restrictToOwner(field: 'by', idOf: (User u) => u.id))
+          ..beforeCreated.listen(
+            associateCurrentUser(field: 'by', idOf: (User u) => u.id),
+          );
+        await posts.create(<String, dynamic>{'by': 'guest'});
+        var jwt = AuthToken(userId: 'x').serialize(auth.hmac);
+        for (var cookie in [null, jwt]) {
+          for (var (method, path) in [
+            ('GET', '/posts'),
+            ('DELETE', '/posts/0'),
+          ]) {
+            expect((await send(app, method, path, cookie: cookie)).status, 401);
+          }
+          var got = await send(
+            app,
+            'POST',
+            '/posts',
+            cookie: cookie,
+            body: {'a': 1},
+          );
+          expect(got.status, 401);
+        }
+        var got = await send(
+          app,
+          'GET',
+          '/posts',
+          headers: {'x-user': 'guest'},
+        );
+        expect(got.body, contains('"by":"guest"'));
+      },
+    );
+  }
+
+  test('a factory of the user that throws a 401 is no user', () async {
+    var app = Angel();
+    var auth = AngelAuth<User>(
+      jwtKey: 'key',
+      serializer: (user) => user.id,
+      deserializer: (id) => users[id]!,
+      enforceIp: false,
+    );
+    auth.strategies['local'] = LocalAuthStrategy(
+      (username, password) => password == 'right' ? users[username] : null,
+    );
+    await app.configure(auth.configureServer);
+    var status = 401;
+    app
+      ..fallback((req, res) {
+        req.container!.registerFactory<User>(
+          (_) => throw AngelHttpException(statusCode: status, message: ''),
+        );
+        return true;
+      })
+      ..get(
+        '/',
+        (req, res) => 'ok',
+        middleware: [requireAuthentication<User>()],
+      )
+      ..get('/ignored', (RequestContext req, res) {
+        auth.ignoreRequestJwt(req);
+        return '${auth.currentUser(req)}';
+      })
+      ..post('/login', auth.authenticate('local'));
+    expect((await send(app, 'GET', '/')).status, 401);
+    expect((await send(app, 'GET', '/ignored')).body, '"null"');
+    var got = await send(app, 'POST', '/login', body: login('bob'));
+    expect(got.status, 200);
+    got = await send(app, 'POST', '/login', body: login('bob', 'wrong'));
+    expect(got.status, 401);
+    // Another error is not of a request without a user.
+    status = 503;
+    expect((await send(app, 'GET', '/')).status, 503);
+  });
 
   group('claims', () {
     test('of an exp before iat are refused', () {
@@ -311,13 +632,112 @@ void sessions<U>(String kind) => group('$kind:', () {
       expect(events, ['callback', 'in bob', 'in bob']);
     });
 
-    test('with a logout in its tokenCallback leaves no user', () async {
+    for (var as in [null, 'bob']) {
+      test('with a logout in its tokenCallback is a 401 without a JWT'
+          '${as == null ? '' : ', of a user who was signed in'}', () async {
+        var called = false;
+        for (var callback in [null, (req, res, jwt) => called = true]) {
+          await configure(create());
+          var got = await run([
+            if (as != null) requireRole('editor'),
+            auth.authenticate(
+              'local',
+              AngelAuthOptions<U>(
+                tokenCallback: (req, res, token, user) async {
+                  await auth.logout()(req, res);
+                },
+                callback: callback,
+              ),
+            ),
+          ], as: as);
+          expect(got.status, 401);
+          expect(got.body, isNot(contains('token')));
+          expect(cookieOf(got), '');
+          expect(events, ['out bob']);
+        }
+        expect(called, isFalse);
+      });
+    }
+
+    for (var how in ['loginById', 'signIn', 'authenticate']) {
+      test('whose tokenCallback signs another user in, by $how, gives the JWT '
+          'of that one', () async {
+        String? given;
+        for (var callback in [
+          null,
+          (RequestContext req, ResponseContext res, String jwt) {
+            given = AuthToken.parse(jwt).userId;
+            return true;
+          },
+        ]) {
+          await configure(create());
+          auth.strategies['guest'] = LocalAuthStrategy<U>(
+            (username, password) => users['bob'] as U?,
+          );
+          var got = await run([
+            auth.authenticate(
+              'local',
+              AngelAuthOptions<U>(
+                tokenCallback: (req, res, token, user) async {
+                  await auth.logout()(req, res);
+                  switch (how) {
+                    case 'loginById':
+                      await auth.loginById('bob', req, res);
+                    case 'signIn':
+                      auth.signIn(
+                        req,
+                        AuthToken(userId: 'bob'),
+                        users['bob'] as U,
+                      );
+                    default:
+                      await auth.authenticate(
+                        'guest',
+                        AngelAuthOptions<U>(canRespondWithJson: false),
+                      )(req, res);
+                  }
+                },
+                callback: callback,
+              ),
+            ),
+          ], user: 'alice');
+          expect(got.status, 200);
+          if (callback == null) {
+            var body = json.decode(got.body) as Map;
+            expect(body['data'], {'id': 'bob'});
+            expect(AuthToken.parse(body['token'] as String).userId, 'bob');
+          }
+          // One of signIn sets no cookie, but the login that it is in does.
+          expect(cookieOf(got), 'bob');
+          expect(events, ['out alice', if (how != 'signIn') 'in bob']);
+        }
+        expect(given, 'bob');
+      });
+    }
+
+    test('with a logout in its tokenCallback may be answered by it, or '
+        'redirect', () async {
       var got = await run([
         authenticate((req, res, token, user) async {
           await auth.logout()(req, res);
+          return {'suspended': true};
         }),
       ]);
-      expect(got.body, '"null 401"');
+      expect(got.body, '{"suspended":true}');
+
+      await configure(create());
+      got = await run([
+        auth.authenticate(
+          'local',
+          AngelAuthOptions<U>(
+            failureRedirect: '/suspended',
+            tokenCallback: (req, res, token, user) async {
+              await auth.logout()(req, res);
+            },
+          ),
+        ),
+      ]);
+      expect(got.status, 302);
+      expect(got.headers.value('location'), '/suspended');
       expect(cookieOf(got), '');
     });
 
@@ -628,6 +1048,41 @@ void sessions<U>(String kind) => group('$kind:', () {
         expect(events, ['refused 403']);
       }
     });
+
+    for (var nested in [false, true]) {
+      test('tells of no login after a logout in the callback'
+          '${nested ? ', as of authenticate' : ''}', () async {
+        for (var refused in [true, false]) {
+          await configure(create());
+          await run([
+            optional(
+              authenticate((req, res, token, user) async {
+                await auth.logout()(req, res);
+                await (nested
+                    ? authenticate()(req, res)
+                    : auth.loginById('alice', req, res));
+                await auth.loginById('bob', req, res);
+                await Future<void>.delayed(Duration.zero);
+                events.add('callback');
+                if (refused) throw AngelHttpException.forbidden();
+              }),
+            ),
+          ]);
+          expect(
+            events,
+            refused
+                ? ['callback', 'refused 403']
+                : [
+                    'callback',
+                    'out bob',
+                    nested ? 'in bob' : 'in alice',
+                    // Of loginById; the first login is of no one any more.
+                    'in bob',
+                  ],
+          );
+        }
+      });
+    }
 
     test('undoes a logout that the callback made', () async {
       var got = await run([

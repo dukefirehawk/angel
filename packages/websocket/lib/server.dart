@@ -447,9 +447,8 @@ class AngelWebSocket {
         // or of the JWT of its upgrade request, can sign in again as the same
         // user, as with a refreshed JWT, which replaces its token and user,
         // as that of roles that have changed; not as another. One that a
-        // handler signed in before it was upgraded keeps the user in its
-        // container, which cannot replace it: it must reconnect.
-        var container = socket.request.container!;
+        // handler signed in before it was upgraded, as by a session, keeps
+        // that user: it must reconnect.
         var current = await _userIdOf(socket, auth);
         if (socket._closed) return;
         // Before the user is registered, so that one that cannot be encoded
@@ -464,8 +463,9 @@ class AngelWebSocket {
                   'sign in as this one.',
             );
           }
-          var signIn = _signIns[container];
-          if (signIn == null) {
+          var before = socket._userBefore;
+          if (before != null &&
+              identical(before, auth.currentUser(socket.request))) {
             throw AngelHttpException(
               statusCode: 409,
               message:
@@ -473,20 +473,9 @@ class AngelWebSocket {
                   'cannot sign in again. Reconnect to sign in with this JWT.',
             );
           }
-          signIn
-            ..token = token
-            ..user = user;
-          _registerType(container, signIn, user.runtimeType);
-          // Of which the socket is closed once it expires.
-          socket._token = token;
-          _closeOnExpiry(socket);
-          socket._onAuthenticated.add(null);
-          socket._sendEncoded(authenticated);
-          return;
         }
 
-        _register(container, auth, token, user);
-        socket._token = token;
+        _register(socket.request, auth, token, user);
         _closeOnExpiry(socket);
         socket._onAuthenticated.add(null);
         socket._sendEncoded(authenticated);
@@ -560,37 +549,29 @@ class AngelWebSocket {
     return (token, user);
   }
 
-  /// The sign-in of the container of each socket's request, which its
-  /// factories give, so that signing in again replaces it.
-  static final Expando<_SignIn> _signIns = Expando('signIns');
-
-  /// Makes [user] and [token] those of [container]: [user] as AngelAuth's
-  /// user type, of which AngelAuth, its checks and its hooks read it, and as
-  /// its own type, which may differ, as that of a Map, for handlers that
-  /// inject it so. Of factories, which give those of a later sign-in.
+  /// Makes [user] and [token] those of [req], in place of those of an earlier
+  /// sign-in: [user] as AngelAuth's user type, of which AngelAuth, its checks
+  /// and its hooks read it, and as its own type, which may differ, as that of
+  /// a Map, for handlers that inject it so.
   static void _register(
-    Container container,
+    RequestContext req,
     AngelAuth auth,
     AuthToken token,
     Object user,
   ) {
-    var signIn = _signIns[container] = _SignIn(token, user);
-    container
-      ..registerFactory<AuthToken>((_) => signIn.token)
-      ..registerFactory<Object>((_) => signIn.user, as: auth.userType);
-    _registerType(container, signIn, user.runtimeType);
-  }
-
-  /// Makes the user of [signIn] that of its own [type] too, if [container]
-  /// has none of it yet. Once a later sign-in has a user of another type, it
-  /// is no longer of that one.
-  static void _registerType(Container container, _SignIn signIn, Type type) {
+    auth.signIn(req, token, user);
+    var container = req.container!, type = user.runtimeType;
     if (container.has(type)) return;
+    // Of a factory, which gives the user of a later sign-in, and none once a
+    // handler logged the socket out.
     container.registerFactory<Object>((_) {
-      var user = signIn.user;
-      if (user.runtimeType != type) {
+      Object? user = auth.currentUser(req);
+      if (user == null || user.runtimeType != type) {
         throw StateError(
-          'The WebSocket is signed in as a ${user.runtimeType}, not a $type.',
+          user == null
+              ? 'The WebSocket is signed out.'
+              : 'The WebSocket is signed in as a ${user.runtimeType}, not a '
+                    '$type.',
         );
       }
       return user;
@@ -609,12 +590,12 @@ class AngelWebSocket {
   /// `AngelAuth` too, with `AngelAuth.ignoreRequestJwt`, which would read it
   /// later of the request, which stays open. Not signed in if [allowAuth]
   /// is `false`, though such a cookie is still ignored, or if a handler
-  /// before this one has signed the request in already.
+  /// before this one has signed the request in already, or logged it out.
   Future<AuthToken?> _signInOfRequest(RequestContext req) async {
     var container = req.container;
     if (container == null || !container.has<AngelAuth>()) return null;
     var auth = container.make<AngelAuth>();
-    if (container.has(auth.userType)) return null;
+    if (auth.currentUser(req) != null || auth.isLoggedOut(req)) return null;
     if (!allowAuth) {
       // Read of the request by the checks and hooks of the socket's
       // actions otherwise, as another site's socket is sent the cookie too:
@@ -650,7 +631,7 @@ class AngelWebSocket {
 
     try {
       var (token, user) = await _verify(auth, jwt, req.ip);
-      _register(container, auth, token, user);
+      _register(req, auth, token, user);
       return token;
     } on AngelHttpException catch (e) {
       _log.fine('The JWT of a WebSocket upgrade request was refused', e);
@@ -669,20 +650,43 @@ class AngelWebSocket {
   Future<String?> _userIdOf(WebSocketContext socket, AngelAuth auth) async {
     var container = socket.request.container!;
     if (container.has<AuthToken>()) return container.make<AuthToken>().userId;
-    if (container.has(auth.userType)) {
-      return await auth.serializeUser(container.make(auth.userType));
-    }
-    return null;
+    // Not a user in the container of the app, which is of no socket.
+    var user = auth.currentUser(socket.request);
+    return user == null ? null : await auth.serializeUser(user);
   }
 
-  /// The JWT that [socket] is signed in with: the last one it signed in
-  /// with, or else that of its upgrade request, if a handler read it.
+  /// The JWT that [socket] is signed in with, if any, as of its upgrade
+  /// request, an `authenticate` action, or a handler that signed it in.
   static AuthToken? _tokenOf(WebSocketContext socket) {
-    var token = socket._token;
-    if (token != null) return token;
     var container = socket.request.container;
-    if (container == null || !container.has<AuthToken>()) return null;
-    return container.make<AuthToken>();
+    if (container == null) return null;
+    if (container.has<AngelAuth>()) {
+      return container.make<AngelAuth>().currentToken(socket.request);
+    }
+    return container.has<AuthToken>() ? container.make<AuthToken>() : null;
+  }
+
+  /// The socket of each request, of which [_watch] sets the expiry.
+  final Expando<WebSocketContext> _sockets = Expando('sockets');
+
+  final Set<AngelAuth> _watched = Set.identity();
+
+  /// Has [socket] closed on the expiry of the token it has then, also once a
+  /// handler signs it in, or logs it out, at any time.
+  void _watch(WebSocketContext socket) {
+    _sockets[socket.request] = socket;
+    var container = socket.request.container;
+    if (container == null || !container.has<AngelAuth>()) return;
+    var auth = container.make<AngelAuth>();
+    if (!_watched.add(auth)) return;
+    // In no scope of a container, as that of a guard, whose sign-in is of its
+    // action only: the token read is that of the socket itself.
+    Zone.root.run(() {
+      auth.onSessionChange.listen((req) {
+        var socket = _sockets[req];
+        if (socket != null) _closeOnExpiry(socket);
+      });
+    });
   }
 
   /// Whether the JWT that [socket] is signed in with has expired.
@@ -724,7 +728,7 @@ class AngelWebSocket {
   }
 
   /// Closes [socket], whose JWT has expired, with [jwtExpiredCloseCode]:
-  /// its user stays in its container, which cannot remove it. The client
+  /// it does not stay open signed out, as the client is not told. The client
   /// connects again, signed out, or signed in with a new JWT.
   void _closeExpired(WebSocketContext socket) {
     if (socket._closed) return;
@@ -1014,6 +1018,7 @@ class AngelWebSocket {
     // Closed by [closeClients] meanwhile, which closes its request.
     if (!_clients.contains(socket)) return;
 
+    _watch(socket);
     _onConnection.add(socket);
 
     socket.request.container?.registerSingleton<WebSocketContext>(socket);
@@ -1113,6 +1118,9 @@ class AngelWebSocket {
       // 10.5.0 closes the request.
       var ip = req.ip;
       var token = await _signInOfRequest(req);
+      var before = token != null || req.container?.has<AngelAuth>() != true
+          ? null
+          : req.container!.make<AngelAuth>().currentUser(req);
 
       res.detach();
       WebSocket ws;
@@ -1133,7 +1141,7 @@ class AngelWebSocket {
         res,
         serializer: serializer,
         ip: ip,
-      ).._token = token;
+      ).._userBefore = before;
       scheduleMicrotask(() => handleClient(socket));
       return false;
     } else if (req is Http2RequestContext && res is Http2ResponseContext) {
@@ -1150,14 +1158,6 @@ class AngelWebSocket {
       );
     }
   }
-}
-
-/// The token and user that a socket is signed in with.
-class _SignIn {
-  AuthToken token;
-  Object user;
-
-  _SignIn(this.token, this.user);
 }
 
 /// A call of a service by an action of [socket], of

@@ -109,7 +109,7 @@ Once a strategy succeeds, `authenticate` issues a JWT and sets the `token` cooki
 
 `onLogin` tells you of every new login once it is accepted, however it is answered. It is not told of a login that `tokenCallback` refuses, nor of a user who was already signed in.
 
-To refuse a login, throw from `tokenCallback`. If you catch the error and go on, the request is as it was before the login: it has the user it had, or the one of its JWT, if any. The callback runs with the request signed in as the user, so what it injects or checks is of the new user.
+To refuse a login, throw from `tokenCallback`. If you catch the error and go on, the request is as it was before the login: it has the user it had, or the one of its JWT, if any. The callback runs with the request signed in as the user, so what it injects or checks is of the new user. A callback that calls `logout` instead, and returns `null`, refuses the login too, with a 401 or `failureRedirect`, and the request stays logged out. If it signs another user in after that, the response has the user and JWT of that one.
 
 To sign a user in from your own code, use `login` with an `AuthToken` you have verified, for example with `AuthToken.validate`, or `loginById` with a user id. Both throw a 403 if the user doesn't exist. If the request already has a user, it keeps that user, and the new one applies from the next request.
 
@@ -278,6 +278,7 @@ app.authenticateViaPopup('/auth/google').listen((jwt) {
 - **`OPTIONS` is checked.** `requireAuthentication` and the role and permission checks let every `OPTIONS` request through, so a handler registered with `app.all` ran without a login. Now they answer a CORS preflight with an empty 204, and any other `OPTIONS` request needs a user who is allowed. Run `cors()` before the checks, as with `app.fallback(cors())`, so that preflights get their headers. If you have an `OPTIONS` handler of your own behind a check, move it before the check.
 - **Short-lived JWTs stay short-lived.** `POST /auth/token` gave every JWT the default lifespan. A JWT with a shorter `lifeSpan`, as set in a `tokenCallback`, now keeps it. One with a longer `lifeSpan` still gets the default, unless you raise `maxRenewedLifeSpan`.
 - **`logout` leaves no user.** Handlers after `logout` had the user who logged out. Now the request has none, and checks answer 401. Read the user in a handler before it, or listen to `onLogout`.
+- **A `tokenCallback` that logs out refuses the login.** The response was a 200 with a JWT that worked. Now it is a 401, or a redirect to `failureRedirect`, unless the callback returns an answer of its own.
 - **A user in the app's container is no user of a request.** A singleton or factory of your `User` type in `app.container`, such as a `Map` of settings or a guest user, was taken for the user of every request: checks passed without a JWT, and a login with a wrong password got one. It no longer is. If a factory there works out the user of each request, as from a header, or a test signs a user in so, register the user in the container of the request instead:
 
   ```dart

@@ -1,5 +1,5 @@
 name: angel3_websocket
-version: 10.2.0
+version: 10.2.1
 description: This library provides WebSockets support for Angel3 framework.
 homepage: https://angel3-framework.web.app/
 repository: https://github.com/dart-backend/angel/
@@ -9,7 +9,7 @@ resolution: workspace
 environment:
   sdk: '>=3.14.0 <4.0.0'
 dependencies:
-  angel3_auth: ^10.3.0
+  angel3_auth: ^10.4.0
   angel3_client: ^10.0.0
   angel3_container: ^10.2.0
   angel3_framework: ^10.5.0

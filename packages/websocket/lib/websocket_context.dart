@@ -60,9 +60,9 @@ class WebSocketContext {
   /// [AngelWebSocket.closeClients] closes it and its request itself.
   Future<void>? _connecting;
 
-  /// The JWT the socket last signed in with, by an `authenticate` action,
-  /// or of its upgrade request.
-  AuthToken? _token;
+  /// The user that a handler signed the upgrade request in as, if any, before
+  /// [AngelWebSocket.handleRequest]: the socket cannot sign in in its place.
+  Object? _userBefore;
 
   /// Closes the socket once the JWT it is signed in with expires.
   Timer? _expiry;

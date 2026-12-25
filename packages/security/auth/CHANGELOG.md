@@ -7,19 +7,23 @@
 * **Breaking:** `requireAuthentication` and the role and permission checks no longer let every `OPTIONS` request through, which ran a handler of `app.all` without a login. A CORS preflight is answered with an empty `204`; any other `OPTIONS` request needs an allowed user. Run `cors()` before the checks, and put an `OPTIONS` handler of your own before them
 * **Breaking:** On a `HookedService` that wraps another, the hooks of the inner one see the request when `restrictToOwner` reads a record to check its owner, where they saw an internal call. A user who may not `read` there can no longer `modify`, `update` or `remove` their own records: allow them to `read`, or put `restrictToOwner` on the inner service. The hooks of a service inside a `service.map` still see an internal call
 * **Breaking:** `logout` leaves the request without a user: a handler after it that reads the user, and every check, gets a `401`, or fails, where it had the user who logged out. Read the user before `logout`
-* **Breaking:** A singleton or factory of the `User` type in the container of the app is no longer taken for the user of a request: it passed checks without a JWT, and a login with a wrong password got a JWT. If such a factory works out the user of each request, register the user in the container of the request instead, as in a middleware
+* **Breaking:** A singleton or factory of the `User` type in the container of the app is no longer taken for the user of a request: it passed checks without a JWT, and a login with a wrong password got a JWT. If such a factory works out the user of each request, register the user in the container of the request instead, as in a middleware. `restrictToOwner` and `associateCurrentUser` are a `401` too
+* **Breaking:** If a `tokenCallback` logs the user out and returns `null`, `authenticate` is a `401`, or redirects to `failureRedirect`. The answer was a `200` with a JWT that worked, `callback` was given it too, and `onLogin` was told of the login. If it signs another user in, the answer has the user and JWT of that one
 
 ### New in 10.4.0
 
 * **`maxRenewedLifeSpan`:** The longest lifespan of a renewed JWT, in milliseconds; `jwtLifeSpan` by default, and `-1` for no limit. Raise it to keep a longer `lifeSpan` that a `tokenCallback` sets, as for "remember me"
 
+* **Signing a connection in:** `AngelAuth.signIn` makes a user and a token those of a request, in place of any it has. `currentUser` gives the user a request has already, without reading its JWT, `currentToken` its token, and `isLoggedOut` tells whether it was logged out. `onSessionChange` fires when any of them changes. `angel3_websocket` 10.2.1 needs them
+
 ### Fixes in 10.4.0
 
+* **Users that are `null`:** With a nullable `User` type, `null` registered in the container of a request is no user. It passed `requireAuthentication` without a JWT, and a login with the right password was a `401`. Nor is there a user if a factory of the request throws a `401`
 * **Roles during a login:** In a `tokenCallback`, `req.authorities` is of the user who signs in. It was of the user of the JWT the request came with, or a `401` without one
 * **Roles of a registered user:** A user that a handler registered no longer gets the roles of another user's JWT, or of a token given to `login`: a check is a `401`
 * **Renewed JWTs:** `POST /auth/token` keeps the lifespan of a JWT shorter than `jwtLifeSpan`, where it became the default; a longer one still does. `authenticate`, for a user who is signed in already, does the same, and keeps the JWT's payload
 * **`exp` claims:** A JWT whose `exp` is before its `iat` is a `401`, where it was valid for ever, as is one whose `exp` is not a number
-* **Refused logins:** A `tokenCallback` that throws leaves the request as it was before the login, if you catch the error: the refused user is no longer in its container, passes no check, and gets no `token` cookie of a `login` in the callback, nor is `onLogin` told of that
+* **Refused logins:** A `tokenCallback` that throws leaves the request as it was before the login, if you catch the error: the refused user is no longer in its container, passes no check, and gets no `token` cookie of a `login` in the callback, nor are `onLogin` and `onLogout` told of what the callback did
 * **Login after `logout`:** In the same request, `authenticate` checks the credentials, where it answered with the user who logged out, and the new user is of that request too
 * **The `token` cookie:** It lasts as long as its JWT, also if a `tokenCallback` changed the `lifeSpan`, and 400 days if only that JWT never expires. A login after a `logout`, or another login, in the same request sets it
 * **Deleted users:** A `deserializer` that throws a `404`, as the `read` of a service does, makes a JWT a `401`, and `login` and `loginById` a `403`

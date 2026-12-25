@@ -9,6 +9,8 @@ class Container {
   final Map<Type, dynamic Function(Container)> _factories = {};
   // Types of the singletons here that a factory of registerLazySingleton made.
   final Set<Type> _madeTypes = {};
+  // Types of the singletons here that registerSingleton may replace.
+  final Set<Type> _overridableTypes = {};
   final Map<String, dynamic> _namedSingletons = {};
   final Container? _parent;
 
@@ -356,7 +358,7 @@ class Container {
     }
     //as ??= T == dynamic ? as : T;
 
-    if (_singletons.containsKey(t2)) {
+    if (_singletons.containsKey(t2) && !_overridableTypes.remove(t2)) {
       throw StateError('This container already has a singleton for $t2.');
     }
 
@@ -371,6 +373,11 @@ class Container {
   bool hasSingleton<T>([Type? type]) =>
       _current._singletons.containsKey(type ?? T);
 
+  /// Whether this container itself has a singleton of the given type that
+  /// [registerSingleton] may replace, of an `overridable` [replaceSingleton].
+  bool isOverridable<T>([Type? type]) =>
+      _current._overridableTypes.contains(type ?? T);
+
   /// Registers [object] as [registerSingleton] does, in place of the singleton
   /// of the type that this container has, if any.
   ///
@@ -378,10 +385,16 @@ class Container {
   /// [object] instead, until [unregisterSingleton]. A factory of the type stays
   /// too, and is not used until then.
   ///
+  /// If [overridable], [registerSingleton] may replace it, once, where it
+  /// would throw: for a default that others may register their own in place of.
+  ///
   /// Returns [object].
-  T replaceSingleton<T>(T object, {Type? as}) {
-    unregisterSingleton(as ?? (T == dynamic ? object.runtimeType : T));
-    return registerSingleton<T>(object, as: as);
+  T replaceSingleton<T>(T object, {Type? as, bool overridable = false}) {
+    var t2 = as ?? (T == dynamic ? object.runtimeType : T);
+    unregisterSingleton(t2);
+    registerSingleton<T>(object, as: as);
+    if (overridable) _current._overridableTypes.add(t2);
+    return object;
   }
 
   /// Removes the singleton of the given type that this container has, and
@@ -394,6 +407,7 @@ class Container {
     if (!current._singletons.containsKey(t2)) return false;
     current._singletons.remove(t2);
     current._madeTypes.remove(t2);
+    current._overridableTypes.remove(t2);
     return true;
   }
 

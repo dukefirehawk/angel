@@ -57,6 +57,27 @@ void main() {
       });
     }
 
+    test('gives way to registerSingleton once, if overridable', () {
+      container.replaceSingleton<String>('a', overridable: true);
+      expect(container.make<String>(), 'a');
+      expect(container.isOverridable<String>(), isTrue);
+      expect(container.createChild().isOverridable(String), isFalse);
+      expect(container.registerSingleton<String>('b'), 'b');
+      expect(container.isOverridable<String>(), isFalse);
+      expect(container.make<String>(), 'b');
+      expect(() => container.registerSingleton<String>('c'), throwsStateError);
+
+      container
+        ..replaceSingleton<String>('a', overridable: true)
+        ..replaceSingleton<String>('b');
+      expect(() => container.registerSingleton<String>('c'), throwsStateError);
+      container
+        ..replaceSingleton<String>('a', overridable: true)
+        ..unregisterSingleton<String>()
+        ..registerSingleton<String>('b');
+      expect(() => container.registerSingleton<String>('c'), throwsStateError);
+    });
+
     test('of a lazy singleton ends with unregisterSingleton', () {
       var count = 0;
       container
