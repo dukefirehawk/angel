@@ -205,7 +205,7 @@ class Container {
   }
 
   dynamic _construct(Type t2, Set<Type> resolving) {
-    var reflectedType = reflector.reflectType(t2);
+    var reflectedType = _reflecting(() => reflector.reflectType(t2));
     var positional = [];
     var named = <String, dynamic>{};
 
@@ -274,8 +274,9 @@ class Container {
     }
   }
 
-  /// The errors that a constructor or a factory threw, which look like those
-  /// of a reflector.
+  /// Of the errors that look like those of a reflector, whether a constructor
+  /// or a factory threw it, or a reflector did, as of a type that one of them
+  /// needs.
   static final Expando<bool> _thrownByCode = Expando('thrownByCode');
 
   /// Runs [code], a constructor or a factory, and marks what it throws for
@@ -285,10 +286,24 @@ class Container {
     try {
       return code();
     } on UnsupportedError catch (e) {
-      _thrownByCode[e] = true;
+      _thrownByCode[e] ??= true;
       rethrow;
     } on ArgumentError catch (e) {
-      _thrownByCode[e] = true;
+      _thrownByCode[e] ??= true;
+      rethrow;
+    }
+  }
+
+  /// Runs [reflect], of the [reflector], and marks what it throws as its own,
+  /// also for the factory or constructor that it is thrown through.
+  static T _reflecting<T>(T Function() reflect) {
+    try {
+      return reflect();
+    } on UnsupportedError catch (e) {
+      _thrownByCode[e] = false;
+      rethrow;
+    } on ArgumentError catch (e) {
+      _thrownByCode[e] = false;
       rethrow;
     }
   }
@@ -297,7 +312,8 @@ class Container {
   /// as opposed to being thrown by a constructor or factory: a
   /// [ReflectionException], a reflector that cannot reflect the type
   /// ([UnsupportedError], [ArgumentError]), or an abstract class. One of those
-  /// that a constructor or factory threw in [make] is not.
+  /// that a constructor or factory threw in [make] is not, unless it is of a
+  /// type that it asked a container for.
   ///
   /// Use it to leave an optional dependency out when [make] cannot build it.
   static bool isUnconstructible(Object error) =>
@@ -360,6 +376,22 @@ class Container {
 
     _factories[t2] = f;
     return f;
+  }
+
+  /// Registers [f] as [registerFactory] does, in place of the factory of the
+  /// type that this container has, if any, and returns a function that puts
+  /// that one back.
+  ///
+  /// One of a parent is not changed: this container, and its children, use [f]
+  /// instead. A singleton of the type that this container has stays, and goes
+  /// before [f]: see [unregisterSingleton].
+  void Function() replaceFactory<T>(T Function(Container) f, {Type? as}) {
+    var factories = _current._factories, t2 = as ?? T;
+    var before = factories[t2];
+    factories[t2] = f;
+    return () {
+      before == null ? factories.remove(t2) : factories[t2] = before;
+    };
   }
 
   /// Registers a singleton. Any attempt to resolve the

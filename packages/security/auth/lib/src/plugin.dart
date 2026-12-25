@@ -248,12 +248,13 @@ class AngelAuth<User> {
       return _AuthResult(session.owner, session.token);
     });
 
-    appContainer.registerFactory<Future<User>>((container) async {
-      var result = await container.makeAsync<_AuthResult<User>>();
-      return result.user;
-    });
+    appContainer.registerFactory<Future<User>>(_futureUserOf);
 
+    // Of the same user, or a 401. A `Future<User>` of the request is not asked
+    // for its user, as it may wait for this itself.
     appContainer.registerFactory<Future<AuthToken>>((container) async {
+      var req = container.make<RequestContext>();
+      if (_userOfRequest(req) != null) return (await _sessionOf(req)).token;
       var result = await container.makeAsync<_AuthResult<User>>();
       return result.token;
     });
@@ -284,6 +285,15 @@ class AngelAuth<User> {
       await _onLogout.close();
       await _onSessionChange.close();
     });
+  }
+
+  /// The user of the request of [container]: the one it has already, as one
+  /// that a handler registered, as the checks and [currentUser] have it, or
+  /// that of its JWT, or a 401.
+  Future<User> _futureUserOf(Container container) async {
+    var known = _userOfRequest(container.make<RequestContext>());
+    if (known != null) return known.$1;
+    return (await container.makeAsync<_AuthResult<User>>()).user;
   }
 
   /// Whom [req] is signed in as, or that it is logged out, once it is known:
@@ -319,11 +329,19 @@ class AngelAuth<User> {
   /// may read the user of the JWT itself.
   static final Object _findingKey = Object();
 
+  /// The `Future<User>`s that gave no user, which are not awaited again: one
+  /// that failed never ends in another error zone than that of its request,
+  /// as that of a listener of a WebSocket.
+  final Expando<bool> _foundNone = Expando('foundNone');
+
   /// Finds the user of a `Future<User>` that a handler registered for [req],
   /// as by an API key, which goes before its JWT, and makes it that of the
-  /// request. Returns whether there is one: none of `null`, or of a `401`, or
-  /// of a request that was logged out.
-  @internal
+  /// request, as the checks and hooks do. Returns whether there is one: none of
+  /// `null`, or of a `401`, or of a request that was logged out. Any other
+  /// error, as of a database that is down, is thrown.
+  ///
+  /// For code that reads [currentUser] before any check, as `angel3_websocket`
+  /// does before it upgrades a request.
   Future<bool> findUser(RequestContext req) async {
     if (User == dynamic ||
         isLoggedOut(req) ||
@@ -332,14 +350,18 @@ class AngelAuth<User> {
       return false;
     }
     User? user;
+    Future<User>? finding;
     try {
-      user = await runZoned(
+      var found = finding = runZoned<Future<User>>(
         () => req.container!.make<Future<User>>(),
         zoneValues: {_findingKey: req},
       );
+      if (_foundNone[found] == true) return false;
+      user = await found;
     } on AngelHttpException catch (e) {
       if (e.statusCode != 401) rethrow;
     }
+    if (user == null && finding != null) _foundNone[finding] = true;
     if (user == null || isLoggedOut(req)) return false;
     req.container!.replaceSingleton<User>(user, overridable: true);
     return true;
@@ -415,7 +437,7 @@ class AngelAuth<User> {
   ///
   /// Handlers may register a [User] or an [AuthToken] of their own in place of
   /// these. Such a user is kept if [token] is of the same one, as a renewed
-  /// JWT is.
+  /// JWT is, but its roles are those of [user].
   ///
   /// It sets no cookie, and does not tell [onLogin]: for code that signs a
   /// connection in itself, as `angel3_websocket` does. To log a user in over
@@ -423,21 +445,26 @@ class AngelAuth<User> {
   void signIn(RequestContext req, AuthToken token, User user) {
     var container = _containerOf(req);
     var state = _state(req);
-    var isKept = false;
+    var isKept = false, owner = user;
     if (state?.session case var session?) {
       var type = _typeOf(session.owner);
       isKept =
           session.token.userId == token.userId &&
           type == _typeOf(user) &&
           container.hasSingleton(type) &&
-          !identical(container.make(type), session.owner);
-      if (!isKept) container.unregisterSingleton(type);
+          // Of a handler: not the one that a sign-in registered.
+          !identical(container.make(type), session.user);
+      if (isKept) {
+        owner = container.make(type) as User;
+      } else {
+        container.unregisterSingleton(type);
+      }
     }
     if (!isKept) container.replaceSingleton<User>(user, overridable: true);
     container
       ..replaceSingleton<AuthToken>(token, overridable: true)
       ..replaceSingleton<_State<User>>(
-        _State(_Session(user, user, token), login: state?.login),
+        _State(_Session(owner, user, token), login: state?.login),
       );
     _sessionChanged(req);
   }
@@ -517,7 +544,13 @@ class AngelAuth<User> {
     required bool isNew,
   }) {
     var container = req.container!;
-    var types = {_typeOf(user), AuthToken, _State<User>, _JwtResult<User>};
+    var types = {
+      _typeOf(user),
+      Future<User>,
+      AuthToken,
+      _State<User>,
+      _JwtResult<User>,
+    };
     // Not a user that a lazy singleton of the app made for the request, which
     // would be taken for one registered for it when put back.
     bool isKept(Type type) =>
@@ -548,6 +581,9 @@ class AngelAuth<User> {
     }
 
     return () {
+      for (var undo in login.undos.reversed) {
+        undo();
+      }
       // Of another type, if the callback logged another user in.
       if (_state(req)?.session case var session?) {
         var type = _typeOf(session.owner);
@@ -593,6 +629,8 @@ class AngelAuth<User> {
     for (var (stream, user) in login.events) {
       _tell(req, stream, user);
     }
+    // Of a login around it, which may still be refused.
+    _pendingLogin(req)?.undos.addAll(login.undos);
     // Of a callback that logged the user out, no more.
     if (!identical(_state(req)?.session, login)) return;
     var container = req.container!;
@@ -681,7 +719,8 @@ class AngelAuth<User> {
     var stored = _storedAuthorities[req];
     if (stored != null &&
         !session.isPending &&
-        identical(stored.user, session.owner) &&
+        identical(stored.owner, session.owner) &&
+        identical(stored.user, session.user) &&
         identical(stored.token, session.token)) {
       return stored.authorities;
     }
@@ -690,6 +729,7 @@ class AngelAuth<User> {
     if (!isPending) {
       _storedAuthorities[req] = _StoredAuthorities(
         session.owner,
+        session.user,
         token,
         authorities,
       );
@@ -754,7 +794,15 @@ class AngelAuth<User> {
       await container.makeAsync<_AuthResult<User>>();
       session = current();
     }
-    if (session != null) return session;
+    if (session != null) {
+      // Of an object that a handler registered, whose ID [signIn] did not check.
+      if (identical(session.owner, session.user) ||
+          session.isPending ||
+          await serializer(session.owner) == session.token.userId) {
+        return session;
+      }
+      known = null;
+    }
 
     // Of a user and a token that others registered.
     if (known != null) {
@@ -1252,7 +1300,8 @@ class AngelAuth<User> {
   /// a 401, until a login of it, which checks the credentials it sent.
   ///
   /// Without a `successRedirect`, the request goes on to the handlers after
-  /// it, which answer it.
+  /// it, which answer it. A `Future<User>`, or a factory of a [User], that a
+  /// handler registered for the request is not asked for its user again.
   ///
   /// A JWT is not revoked: one that was copied stays valid until it expires.
   RequestHandler logout([AngelAuthOptions<User>? options]) {
@@ -1261,10 +1310,25 @@ class AngelAuth<User> {
       if (user != null) _tell(req, _onLogout, user);
       req.container
         ?..unregisterSingleton(user == null ? User : _typeOf(user))
+        ..unregisterSingleton<Future<User>>()
         ..unregisterSingleton<AuthToken>()
         ..replaceSingleton<_State<User>>(
           _State(null, login: _state(req)?.login),
         );
+      if (req.container case var container?) {
+        // As a middleware registered them, which would give the user again:
+        // for as long as the request lasts, or the scope that this is in.
+        var undos = [
+          if (isRegisteredFor(req, user == null ? User : _typeOf(user)))
+            container.replaceFactory<User>(
+              (_) => throw AngelHttpException.notAuthenticated(),
+              as: user == null ? User : _typeOf(user),
+            ),
+          if (isRegisteredFor(req, Future<User>))
+            container.replaceFactory<Future<User>>(_futureUserOf),
+        ];
+        _pendingLogin(req)?.undos.addAll(undos);
+      }
       _sessionChanged(req);
 
       if (allowCookie == true) {
@@ -1292,10 +1356,10 @@ class AngelAuth<User> {
 /// [authorities] of [user] and [token], as [AngelAuth._storedAuthoritiesOf]
 /// keeps them.
 class _StoredAuthorities<User> {
-  final User user;
+  final User owner, user;
   final AuthToken token;
   final Authorities authorities;
-  _StoredAuthorities(this.user, this.token, this.authorities);
+  _StoredAuthorities(this.owner, this.user, this.token, this.authorities);
 }
 
 /// Whom a request is signed in as, or `null`, once it is logged out.
@@ -1325,6 +1389,10 @@ class _Session<User> {
 
   /// The logins and logouts of the `tokenCallback`, told of once accepted.
   final List<(StreamController<User>, User)> events = [];
+
+  /// What puts back the factories that a [AngelAuth.logout] of the
+  /// `tokenCallback` replaced, if it is refused.
+  final List<void Function()> undos = [];
 
   _Session(
     this.owner,

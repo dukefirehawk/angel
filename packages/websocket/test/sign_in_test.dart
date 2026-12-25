@@ -331,6 +331,130 @@ void signIns<U>(String kind) => group('$kind:', () {
     },
   );
 
+  group('a user that a middleware found', () {
+    if (U != User) return;
+
+    late String? found;
+    late bool asFuture;
+
+    Future<void> startWith(String? id, {bool future = true}) {
+      found = id;
+      asFuture = future;
+      return start([
+        (req, res) {
+          var container = req.container!;
+          if (asFuture) {
+            container.registerLazySingleton<Future<User>>((container) async {
+              if (found == 'down') throw AngelHttpException.unavailable();
+              if (found == 'jwt') {
+                var token = await container.makeAsync<AuthToken>();
+                return User(token.userId);
+              }
+              return User(
+                found ?? (throw AngelHttpException.notAuthenticated()),
+              );
+            });
+          } else {
+            container.registerSingleton<User>(User(found!));
+          }
+          return true;
+        },
+      ]);
+    }
+
+    String userOf(WebSocketContext socket) =>
+        (auth.currentUser(socket.request) as User).id;
+
+    for (var future in [true, false]) {
+      group(future ? 'as a Future,' : 'as a User,', () {
+        test('is that of the socket, not that of a JWT', () async {
+          await startWith('a', future: future);
+          for (var headers in [
+            <String, String>{},
+            {'authorization': 'Bearer ${jwtOf('b')}'},
+            {'cookie': 'token=${jwtOf('b')}'},
+          ]) {
+            var (socket, signIn) = await connect(headers);
+            expect(userOf(socket), 'a');
+            expect(await signIn('b'), 409);
+            expect(userOf(socket), 'a');
+          }
+        });
+
+        test('has the roles of a JWT of the same user', () async {
+          await startWith('a', future: future);
+          var (socket, signIn) = await connect({
+            'authorization': 'Bearer ${jwtOf('a')}',
+          });
+          expect(await whois(socket), 'a');
+          expect(await signIn('b'), 409);
+          expect(await signIn('a'), 'authenticated');
+          expect(await whois(socket), 'a');
+        });
+      });
+    }
+
+    for (var future in [true, false]) {
+      test('has no roles of a JWT that is refused, '
+          '${future ? 'as a Future' : 'as a User'}', () async {
+        await startWith('a', future: future);
+        for (var jwt in [jwtOf('b'), jwtOf('a', lifeSpan: 0), 'nope']) {
+          var (socket, signIn) = await connect({
+            'authorization': 'Bearer $jwt',
+          });
+          await expectLater(
+            socket.request.authorities.timeout(const Duration(seconds: 2)),
+            throwsA(
+              isA<AngelHttpException>().having((e) => e.statusCode, '', 401),
+            ),
+          );
+          expect(userOf(socket), 'a');
+          expect(await signIn('b'), 409);
+        }
+      });
+    }
+
+    test('may be none', () async {
+      await startWith(null);
+      var (socket, signIn) = await connect({
+        'authorization': 'Bearer ${jwtOf('b')}',
+      });
+      expect(await whois(socket), 'b');
+      (socket, signIn) = await connect();
+      expect(await whois(socket), 401);
+      expect(await signIn('b'), 'authenticated');
+      expect(await whois(socket), 'b');
+    });
+
+    test('may be of the JWT, but not of the cookie of any origin', () async {
+      await startWith('jwt');
+      var (socket, signIn) = await connect({
+        'authorization': 'Bearer ${jwtOf('a')}',
+      });
+      expect(await whois(socket), 'a');
+      expect(await signIn('b'), 409);
+      expect(await signIn('a'), 'authenticated');
+      (socket, signIn) = await connect({'cookie': 'token=${jwtOf('a')}'});
+      expect(auth.currentUser(socket.request), isNull);
+    });
+
+    test('that cannot be read refuses the upgrade', () async {
+      await startWith('down');
+      await expectLater(connect(), throwsA(isA<WebSocketException>()));
+    });
+
+    test('once connected is that of the socket too', () async {
+      await start();
+      var (socket, signIn) = await connect();
+      socket.request.container!.registerSingleton<Future<User>>(
+        Future.value(User('a')),
+      );
+      expect(await signIn('b'), 409);
+      expect(await signIn('a'), 'authenticated');
+      expect(await whois(socket), 'a');
+    });
+  });
+
   group('a client that switched users', () {
     late c.WebSockets client;
     late List<int?> errors;

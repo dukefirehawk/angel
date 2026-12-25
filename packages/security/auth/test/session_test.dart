@@ -283,6 +283,47 @@ void main() {
     }
   });
 
+  group('a User that a middleware registers', () {
+    late Angel app;
+    late AngelAuth<User> auth;
+
+    setUp(() async {
+      app = Angel();
+      auth = AngelAuth<User>(
+        jwtKey: 'key',
+        serializer: (user) => user.id,
+        deserializer: (id) => users[id]!,
+        enforceIp: false,
+      );
+      await app.configure(auth.configureServer);
+      app
+        ..fallback((req, res) {
+          req.container!.registerSingleton<User>(User('bob'));
+          return true;
+        })
+        // As a handler with a User parameter gets it, by dart:mirrors.
+        ..get('/user', (req, res) => req.container!.make<Future<User>>())
+        ..get(
+          '/token',
+          (RequestContext req, res) async =>
+              (await req.container!.makeAsync<AuthToken>()).userId,
+        );
+    });
+
+    for (var as in [null, 'alice', 'bob']) {
+      test('is the Future<User>, with the JWT of $as', () async {
+        var jwt = as == null
+            ? null
+            : AuthToken(userId: as).serialize(auth.hmac);
+        var got = await send(app, 'GET', '/user', cookie: jwt);
+        expect(got.body, '{"id":"bob"}');
+        // The token is of that user, or none.
+        got = await send(app, 'GET', '/token', cookie: jwt);
+        expect(got.status, as == 'bob' ? 200 : 401);
+      });
+    }
+  });
+
   group('a request that a handler signs in', () {
     late Angel app;
     late AngelAuth<User> auth;
@@ -313,6 +354,42 @@ void main() {
       var got = await send(app, 'POST', '/', body: login('bob'));
       expect(got.body, '"ok"');
     }
+
+    test('has the roles of the user of its new token, also with an own '
+        'object', () async {
+      await signedIn((req, res) async {
+        var own = User('alice', {'admin'});
+        req.container!.registerSingleton<User>(own);
+        expect((await req.authorities).roles, {'admin'});
+        for (var roles in [
+          {'viewer'},
+          <String>{},
+          {'editor'},
+        ]) {
+          var token = AuthToken(userId: 'alice');
+          auth.signIn(req, token, User('alice', roles));
+          expect((await req.authorities).roles, roles);
+          expect(auth.currentUser(req), same(own));
+          expect(await req.container!.make<Future<User>>(), same(own));
+          // Of the same token, too.
+          auth.signIn(req, token, User('alice', {'other'}));
+          expect((await req.authorities).roles, {'other'});
+        }
+      });
+    });
+
+    test('has no roles of its token with an own object of another', () async {
+      await signedIn((req, res) async {
+        req.container!.registerSingleton<User>(users['bob']!);
+        auth.signIn(req, AuthToken(userId: 'alice'), users['alice']!);
+        await expectLater(
+          () => req.authorities,
+          throwsA(
+            isA<AngelHttpException>().having((e) => e.statusCode, '', 401),
+          ),
+        );
+      });
+    });
 
     test('has no token in a scope that logged it out', () async {
       await signedIn((req, res) async {
@@ -517,6 +594,131 @@ void main() {
       expect(got.body, isNot(contains('bob')));
       expect((await get('/role', as: 'alice')).status, 200);
       expect((await get('/user', as: 'alice')).body, '{"id":"alice"}');
+    });
+
+    test('is gone after a logout, until a login', () async {
+      register = (req, res) {
+        switch (req.headers!.value('x-kind')) {
+          case 'future':
+            req.container!.registerSingleton<Future<User>>(
+              Future.value(User('key')),
+            );
+          case 'lazy future':
+            req.container!.registerLazySingleton<Future<User>>(
+              (_) async => User('key'),
+            );
+          case 'factory':
+            req.container!.registerFactory<User>((_) => User('key'));
+          case 'lazy':
+            req.container!.registerLazySingleton<User>((_) => User('key'));
+        }
+        return true;
+      };
+      app.get('/again', (RequestContext req, ResponseContext res) async {
+        var container = req.container!;
+        Future<String> idOf(FutureOr<User> Function() find) async {
+          try {
+            return (await find()).id;
+          } on AngelHttpException catch (e) {
+            return '${e.statusCode}';
+          } on UnsupportedError {
+            // Not registered, and not made by reflection.
+            return 'none';
+          }
+        }
+
+        Future<List<String>> found() async => [
+          await idOf(() => container.makeAsync<User>()),
+          await idOf(() => container.make<Future<User>>()),
+          await idOf(() => container.make<User>()),
+        ];
+        var out = anyOf(equals('401'), equals('none'));
+        // Of a scope only, and then of the request, more than once.
+        await container.runScoped(() async {
+          await auth.logout()(req, res);
+          expect(await found(), everyElement(out));
+        });
+        expect((await found()).first, 'key');
+        for (var id in ['alice', 'bob']) {
+          await auth.logout()(req, res);
+          expect(await found(), everyElement(out));
+          await auth.loginById(id, req, res);
+          expect(await found(), [id, id, id]);
+        }
+        return 'ok';
+      });
+      for (var kind in ['future', 'lazy future', 'factory', 'lazy']) {
+        var got = await send(app, 'GET', '/again', headers: {'x-kind': kind});
+        expect(got.body, '"ok"', reason: kind);
+      }
+    });
+
+    test('is back once a login that logged it out is refused', () async {
+      for (var kind in ['future', 'factory']) {
+        for (var nested in [false, true]) {
+          app.post('/$kind$nested', (
+            RequestContext req,
+            ResponseContext res,
+          ) async {
+            var container = req.container!;
+            RequestHandler login(
+              FutureOr<void> Function(RequestContext, ResponseContext) body,
+            ) => auth.authenticate(
+              'local',
+              AngelAuthOptions(
+                canRespondWithJson: false,
+                tokenCallback: (req, res, token, user) async {
+                  await body(req, res);
+                  return null;
+                },
+              ),
+            );
+            Future<void> logOut(RequestContext req, ResponseContext res) async {
+              await auth.logout()(req, res);
+              await expectLater(
+                () => container.makeAsync<User>(),
+                throwsA(isA<AngelHttpException>()),
+              );
+            }
+
+            kind == 'future'
+                ? container.registerFactory<Future<User>>(
+                    (_) async => User('key'),
+                  )
+                : container.registerFactory<User>((_) => User('key'));
+            // Of a request whose user is not known yet, as a strategy runs.
+            var refused = kind == 'future'
+                ? login((req, res) async {
+                    if (nested) {
+                      await auth.logout()(req, res);
+                      await login((req, res) async {
+                        await logOut(req, res);
+                        await auth.loginById('alice', req, res);
+                      })(req, res);
+                    } else {
+                      await logOut(req, res);
+                    }
+                    throw AngelHttpException.forbidden();
+                  })
+                : login((req, res) async {
+                    await logOut(req, res);
+                    throw AngelHttpException.forbidden();
+                  });
+            await expectLater(
+              () => refused(req, res),
+              throwsA(isA<AngelHttpException>()),
+            );
+            return container.makeAsync<User>();
+          });
+          var got = await send(
+            app,
+            'POST',
+            '/$kind$nested',
+            body: login('bob'),
+          );
+          expect(got.body, '{"id":"key"}', reason: '$kind, nested: $nested');
+        }
+      }
     });
 
     test('gives way to a login', () async {

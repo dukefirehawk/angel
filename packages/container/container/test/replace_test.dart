@@ -141,6 +141,33 @@ void main() {
     expect(container.createChild().hasSingleton<String>(), isFalse);
   });
 
+  test('replaceFactory replaces that of the container until undone', () {
+    var parent = Container(const EmptyReflector())
+      ..registerFactory<int>((_) => 1);
+    var child = parent.createChild();
+    var undo = child.replaceFactory<int>((_) => 2);
+    var undoAgain = child.replaceFactory<num>((_) => 3, as: int);
+    expect([parent.make<int>(), child.make<int>()], [1, 3]);
+    undoAgain();
+    expect(child.make<int>(), 2);
+    undo();
+    expect(child.make<int>(), 1);
+
+    // A singleton goes before it.
+    child.registerSingleton<int>(4);
+    child.replaceFactory<int>((_) => 5);
+    expect(child.make<int>(), 4);
+    child.unregisterSingleton<int>();
+    expect(child.make<int>(), 5);
+
+    // In a scope, of the scope.
+    child.runScoped(() {
+      child.replaceFactory<int>((_) => 6);
+      expect(child.make<int>(), 6);
+    });
+    expect(child.make<int>(), 5);
+  });
+
   test('hasSingletonUpTo looks no further than the container of another', () {
     var child = container.createChild(), grandchild = child.createChild();
     container.registerSingleton<String>('a');

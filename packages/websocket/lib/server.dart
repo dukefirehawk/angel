@@ -599,43 +599,41 @@ class AngelWebSocket {
   /// later of the request, which stays open. Not signed in if [allowAuth]
   /// is `false`, though such a cookie is still ignored, or if a handler
   /// before this one has signed the request in already, or logged it out.
+  ///
+  /// A user that a middleware registered, as a `User` or a `Future<User>`,
+  /// goes before that of a JWT, which counts only if it is of the same user.
   Future<AuthToken?> _signInOfRequest(RequestContext req) async {
     var container = req.container;
     if (container == null || !container.has<AngelAuth>()) return null;
     var auth = container.make<AngelAuth>();
-    if (auth.currentUser(req) != null || auth.isLoggedOut(req)) return null;
-    if (!allowAuth) {
-      // Read of the request by the checks and hooks of the socket's
-      // actions otherwise, as another site's socket is sent the cookie too:
-      // the JWT that AngelAuth would read, as it reads the cookie before
-      // the query.
-      if (allowedOrigins.isEmpty &&
-          auth.allowCookie &&
-          req.headers?.value('authorization') == null &&
-          req.cookies.any((c) => c.name == 'token')) {
-        auth.ignoreRequestJwt(req);
-      }
-      return null;
-    }
-    var jwt = auth.getJwt(req);
-    if (jwt == null) return null;
-    var ofCookie =
-        req.headers?.value('authorization') == null &&
+    if (auth.isLoggedOut(req)) return null;
+    // Sent to another site's socket too.
+    var untrusted =
+        allowedOrigins.isEmpty &&
         auth.allowCookie &&
-        req.cookies.any((c) => c.name == 'token' && c.value == jwt);
-    var untrusted = ofCookie && allowedOrigins.isEmpty;
-    if (untrusted) {
-      // Of the query, which getJwt reads after the cookie, if allowed: a
-      // query that cannot be decoded is a 400, of req.queryParameters.
-      var query = auth.allowTokenInQuery
-          ? req.queryParameters['token'] as String?
-          : null;
-      if (query == null || query.isEmpty) {
-        auth.ignoreRequestJwt(req);
-        return null;
-      }
-      jwt = query;
+        req.headers?.value('authorization') == null &&
+        req.cookies.any((c) => c.name == 'token');
+    // Read of the request otherwise, by a `Future<User>` below, or by the
+    // checks and hooks of the socket's actions, as the request stays open.
+    // The JWT that AngelAuth would read, as it reads the cookie before the
+    // query.
+    if (untrusted) auth.ignoreRequestJwt(req);
+    var isKnown = auth.currentUser(req) != null;
+    if (isKnown || await auth.findUser(req)) {
+      // Not of a user that a handler gave a token, as with signIn.
+      return untrusted || (isKnown && auth.currentToken(req) != null)
+          ? null
+          : await _tokenOfUser(req, auth);
     }
+    if (!allowAuth) return null;
+    // Of the query, which getJwt reads after the cookie, if allowed: a
+    // query that cannot be decoded is a 400, of req.queryParameters.
+    var jwt = !untrusted
+        ? auth.getJwt(req)
+        : auth.allowTokenInQuery
+        ? req.queryParameters['token'] as String?
+        : null;
+    if (jwt == null || jwt.isEmpty) return null;
 
     try {
       var (token, user) = await _verify(auth, jwt, req.ip);
@@ -646,20 +644,35 @@ class AngelWebSocket {
     } catch (e, st) {
       _log.warning('Failed to sign a WebSocket in with its JWT', e, st);
     }
-    // Nor of the cookie, which AngelAuth would read of the request, which
-    // stays open, once a check or hook asks for the socket's user.
-    if (untrusted) auth.ignoreRequestJwt(req);
+    return null;
+  }
+
+  /// Signs the user that a middleware found for [req] in with the JWT it came
+  /// with, for the roles and expiry of that, and returns its token: `null` if
+  /// it has none, or one of another user.
+  Future<AuthToken?> _tokenOfUser(RequestContext req, AngelAuth auth) async {
+    if (!allowAuth || auth.getJwt(req) == null) return null;
+    try {
+      return await req.container!.makeAsync<AuthToken>();
+    } on AngelHttpException catch (e) {
+      _log.fine('The JWT of a WebSocket upgrade request was refused', e);
+    } catch (e, st) {
+      _log.warning('Failed to sign a WebSocket in with its JWT', e, st);
+    }
     return null;
   }
 
   /// The ID of the user that [socket] is signed in as already, if any: of
   /// its [AuthToken], or else of its user, as [AngelAuth.serializeUser]
-  /// gives it.
+  /// gives it, also of a `Future<User>` that a handler registered for it.
   Future<String?> _userIdOf(WebSocketContext socket, AngelAuth auth) async {
     var container = socket.request.container!;
     if (container.has<AuthToken>()) return container.make<AuthToken>().userId;
     // Not a user in the container of the app, which is of no socket.
     var user = auth.currentUser(socket.request);
+    if (user == null && await auth.findUser(socket.request)) {
+      user = auth.currentUser(socket.request);
+    }
     return user == null ? null : await auth.serializeUser(user);
   }
 

@@ -4,11 +4,12 @@
 
 ### Breaking changes in 10.3.0
 
-* **Breaking:** `make` no longer hides an `ArgumentError` or an `UnsupportedError` that the constructor or factory of an optional dependency throws. The dependency was left out, as if it could not be constructed. `Container.isUnconstructible` is `false` for such an error, so handlers of `angel3_framework` with an optional parameter fail with it too
+* **Breaking:** `make` no longer hides an `ArgumentError` or an `UnsupportedError` that the constructor or factory of an optional dependency throws. The dependency was left out, as if it could not be constructed. `Container.isUnconstructible` is `false` for such an error, so handlers of `angel3_framework` with an optional parameter fail with it too. A dependency that needs a type the reflector does not know is still left out
 
 ### New in 10.3.0
 
 * **Replacing singletons:** `Container.replaceSingleton` registers a singleton in place of the one a container has, `unregisterSingleton` removes it, and `hasSingleton` tells whether the container itself has one. They never change a parent: in a scope of `runScoped`, they end with it. With `overridable: true`, `registerSingleton` may replace the new one, which `isOverridable` tells. `angel3_auth` 10.4.0 needs them
+* **Replacing factories:** `Container.replaceFactory` registers a factory in place of the one a container has, and returns a function that puts the old one back. It never changes a parent. `angel3_auth` 10.4.0 needs it
 * **`hasSingletonUpTo`:** `Container.hasSingletonUpTo` looks for a singleton in a container and its parents, no further than the nearest that has one of another type. `angel3_auth` 10.4.0 needs it
 * **`hasBelow`:** `Container.hasBelow` tells whether a type is registered in a container or its parents, up to a given one. It tells what is registered for a request from what the app gives every request. `angel3_auth` 10.4.0 needs it
 

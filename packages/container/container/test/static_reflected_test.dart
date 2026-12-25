@@ -16,6 +16,16 @@ class Greeter {
   Greeter(this.config, {this.log, this.retries = 3});
 }
 
+class Desk {
+  final Logger logger;
+  Desk(this.logger);
+}
+
+class Office {
+  final Desk? desk;
+  Office({this.desk});
+}
+
 abstract class Shape {}
 
 // What angel3_container_generator generates for the classes above.
@@ -103,6 +113,73 @@ void main() {
       () => container.make<DateTime>(),
       throwsA(predicate(Container.isUnconstructible)),
     );
+  });
+
+  group('an optional dependency whose factory', () {
+    Container of(Logger Function(Container) factory) =>
+        Container(StaticReflector(types: data.types))
+          ..registerFactory<Config>((_) => Config())
+          ..registerFactory<Logger>(factory);
+
+    // Of a type that has no factory itself, so that it may be left out.
+    Office make(Container container) {
+      var reflector = StaticReflector(
+        types: {
+          ...data.types,
+          Desk: StaticReflectedClass(
+            'Desk',
+            Desk,
+            parameters: [
+              ReflectedParameter(
+                'logger',
+                const [],
+                StaticReflectedType('Logger', Logger),
+                true,
+                false,
+              ),
+            ],
+            create: (p, n) => Desk(p[0]),
+          ),
+          Office: StaticReflectedClass(
+            'Office',
+            Office,
+            parameters: [
+              ReflectedParameter(
+                'desk',
+                const [],
+                StaticReflectedType('Desk', Desk),
+                false,
+                true,
+              ),
+            ],
+            create: (p, n) => Office(desk: n['desk']),
+          ),
+        },
+      );
+      return (Container(reflector)
+            ..registerFactory<Logger>((c) => container.make<Logger>()))
+          .make<Office>();
+    }
+
+    test('needs a type without data is left out', () {
+      var container = of((c) {
+        c.make<DateTime>();
+        return Logger();
+      });
+      expect(make(container).desk, isNull);
+      expect(
+        () => container.make<Logger>(),
+        throwsA(predicate(Container.isUnconstructible)),
+      );
+    });
+
+    test('throws an error of its own is not', () {
+      for (var error in [ArgumentError('No host.'), UnsupportedError('No.')]) {
+        var container = of((c) => throw error);
+        expect(() => make(container), throwsA(same(error)));
+        expect(Container.isUnconstructible(error), isFalse);
+      }
+    });
   });
 
   test('combine merges the data of several libraries', () {

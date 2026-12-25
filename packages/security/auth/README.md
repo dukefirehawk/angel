@@ -115,7 +115,7 @@ To sign a user in from your own code, use `login` with an `AuthToken` you have v
 
 ### Protecting routes
 
-A handler gets the request's user with `req.container!.makeAsync<User>()`. A middleware that finds the user itself, as by an API key, can register it in `req.container`, as a `User` or a `Future<User>`: that user goes before the one of a JWT. Its roles need an `AuthToken` of the same user. Such a `Future` may read the JWT, but not `req.authorities`, which waits for it.
+A handler gets the request's user with `req.container!.makeAsync<User>()`. A middleware that finds the user itself, as by an API key, can register it in `req.container`, as a `User` or a `Future<User>`: that user goes before the one of a JWT. Its roles need an `AuthToken` of the same user. Such a `Future` may read the JWT, but not `req.authorities`, which waits for it. After a `logout`, the request has no such user either.
 
 - **`requireAuthentication<User>()`** refuses a request without a user with a 401 and a `WWW-Authenticate: Bearer` challenge. Called with `throwError: false`, it returns `false` instead, for no JWT or one that isn't valid; another error, as a 503 from a deserializer whose database is down, is still thrown.
 - **`forceBasicAuth<User>()`** answers a request with no JWT with a 401 and a `WWW-Authenticate: Basic` challenge, so a browser asks for a username and password. Its realm is `angel3_auth` by default; pass `realm` for another one.
