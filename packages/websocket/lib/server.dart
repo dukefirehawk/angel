@@ -67,7 +67,9 @@ class AngelWebSocket {
   /// If `true`, then clients can authenticate their WebSockets by sending a valid JWT.
   final bool allowAuth;
 
-  /// Send error information across WebSockets, without including debug information..
+  /// If `true`, clients are sent the message of an error that is not an
+  /// [AngelHttpException], and otherwise only that there was one. Its stack
+  /// trace is logged, and never sent.
   final bool sendErrors;
 
   /// A list of clients currently connected to this server via WebSockets.
@@ -540,7 +542,13 @@ class AngelWebSocket {
       throw AngelHttpException.notAuthenticated(message: 'Expired JWT.');
     }
 
-    Object? user = await auth.deserializer(token.userId);
+    Object? user;
+    try {
+      user = await auth.deserializer(token.userId);
+    } on AngelHttpException catch (e) {
+      // As AngelAuth does: of the `read` of a service, which has no record.
+      if (e.statusCode != 404) rethrow;
+    }
     if (user == null) {
       throw AngelHttpException.notAuthenticated(
         message: 'The user of the JWT does not exist.',
@@ -785,7 +793,12 @@ class AngelWebSocket {
         return;
       }
       socket._onData.add(data);
-      var fromJson = json.decode(data.toString());
+      Object? fromJson;
+      try {
+        fromJson = json.decode(data.toString());
+      } on FormatException {
+        // Refused below, as any other that is not an object.
+      }
       if (fromJson is! Map) {
         throw AngelHttpException.badRequest(
           message: 'An action must be a JSON object.',
@@ -866,11 +879,7 @@ class AngelWebSocket {
       socket.sendError(e);
       app.logger.severe(e.message, e.error ?? e, e.stackTrace);
     } else if (sendErrors) {
-      var err = AngelHttpException(
-        message: e.toString(),
-        stackTrace: st,
-        errors: [st.toString()],
-      );
+      var err = AngelHttpException(message: e.toString(), stackTrace: st);
       socket.sendError(err);
       app.logger.severe(err.message, e, st);
     } else {

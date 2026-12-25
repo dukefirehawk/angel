@@ -185,7 +185,8 @@ class Container {
         return search._singletons[t2];
       } else if (search._factories.containsKey(t2)) {
         // Find a factory, if any.
-        return search._factories[t2]!(this);
+        var factory = search._factories[t2]!;
+        return _running(() => factory(this));
       } else {
         search = search._parent;
       }
@@ -258,14 +259,14 @@ class Container {
         }
       }
 
-      return reflectedType
-          .newInstance(
-            isDefault(constructor.name) ? '' : constructor.name,
-            positional,
-            named,
-            [],
-          )
-          .reflectee;
+      return _running(
+        () => reflectedType.newInstance(
+          isDefault(constructor.name) ? '' : constructor.name,
+          positional,
+          named,
+          [],
+        ),
+      ).reflectee;
     } else {
       throw ReflectionException(
         '$t2 is not a class, and therefore cannot be instantiated.',
@@ -273,16 +274,36 @@ class Container {
     }
   }
 
+  /// The errors that a constructor or a factory threw, which look like those
+  /// of a reflector.
+  static final Expando<bool> _thrownByCode = Expando('thrownByCode');
+
+  /// Runs [code], a constructor or a factory, and marks what it throws for
+  /// [isUnconstructible]: a [ReflectionException] is of a type that it needs,
+  /// and cannot be constructed itself.
+  static T _running<T>(T Function() code) {
+    try {
+      return code();
+    } on UnsupportedError catch (e) {
+      _thrownByCode[e] = true;
+      rethrow;
+    } on ArgumentError catch (e) {
+      _thrownByCode[e] = true;
+      rethrow;
+    }
+  }
+
   /// Whether [error] says that a type cannot be constructed by reflection,
   /// as opposed to being thrown by a constructor or factory: a
   /// [ReflectionException], a reflector that cannot reflect the type
-  /// ([UnsupportedError], [ArgumentError]), or an abstract class.
+  /// ([UnsupportedError], [ArgumentError]), or an abstract class. One of those
+  /// that a constructor or factory threw in [make] is not.
   ///
   /// Use it to leave an optional dependency out when [make] cannot build it.
   static bool isUnconstructible(Object error) =>
       error is ReflectionException ||
-      error is UnsupportedError ||
-      error is ArgumentError ||
+      ((error is UnsupportedError || error is ArgumentError) &&
+          _thrownByCode[error] != true) ||
       (error is Error &&
           '$error'.startsWith('Cannot instantiate abstract class'));
 

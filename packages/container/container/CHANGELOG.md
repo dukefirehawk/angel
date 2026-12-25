@@ -2,6 +2,10 @@
 
 ## 10.3.0
 
+### Breaking changes in 10.3.0
+
+* **Breaking:** `make` no longer hides an `ArgumentError` or an `UnsupportedError` that the constructor or factory of an optional dependency throws. The dependency was left out, as if it could not be constructed. `Container.isUnconstructible` is `false` for such an error, so handlers of `angel3_framework` with an optional parameter fail with it too
+
 ### New in 10.3.0
 
 * **Replacing singletons:** `Container.replaceSingleton` registers a singleton in place of the one a container has, `unregisterSingleton` removes it, and `hasSingleton` tells whether the container itself has one. They never change a parent: in a scope of `runScoped`, they end with it. With `overridable: true`, `registerSingleton` may replace the new one, which `isOverridable` tells. `angel3_auth` 10.4.0 needs them
@@ -11,6 +15,7 @@
 ### Fixes in 10.3.0
 
 * **Singleton beside a lazy one:** If a container has both a singleton that you registered and a `registerLazySingleton` of the same type, its children get your singleton, as the container does. They ran the lazy factory
+* **Reflected functions:** `ReflectedFunction`s with different parameters are no longer equal
 
 ## 10.2.0
 

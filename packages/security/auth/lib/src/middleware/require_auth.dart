@@ -11,10 +11,13 @@ import 'preflight.dart';
 ///
 /// [realm] defaults to `'angel3_auth'`.
 ///
+/// A CORS preflight is answered as [requireAuthentication] does.
+///
 /// It is tagged with a [SecurityRequirement] of a `Bearer` JWT or Basic
 /// authentication, and a `401`, which documents of the API list.
 RequestHandler forceBasicAuth<User>({String? realm}) {
   return _forceBasicAuth.tag((RequestContext req, ResponseContext res) async {
+    if (isPreflight(req)) return answerPreflight(res);
     try {
       if (await _hasUser<User>(req)) return true;
     } on AngelHttpException catch (e) {

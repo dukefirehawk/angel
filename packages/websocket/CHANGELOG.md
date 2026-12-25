@@ -9,6 +9,13 @@
 * **Expiry:** A socket is closed when the JWT it is signed in with now expires, also after a handler signs it in or logs it out, which had no effect on it
 * **Reconnecting:** A client whose last sign-in is newer than its `authToken` reconnects with the JWT of that sign-in, not with `authToken`, which may be of an earlier user. Once that JWT expires, or the server refuses it, the client uses `authToken` again if it is of the same user, or else stays signed out until you set another
 * **Untyped `AngelAuth`:** `authenticate` signs the socket in. The client was sent `authenticated`, but every check was a `401`
+* **Stack traces:** With `sendErrors: true`, clients are sent the message of an error, and no longer its stack trace
+* **Deleted users:** A `deserializer` that throws a `404`, as the `read` of a service does, makes `authenticate` a `401`, so the client does not send that JWT again
+* **Messages that are not JSON:** They are a `400`, where they were a `500`
+* **Client services:** An event that the `deserializer` of a service cannot read is an error of its stream, as `onCreated`. It was an uncaught error, which ends a command-line app: listen with `onError`
+* **Relative URLs:** In a browser, `WebSockets('/ws')` connects to the host of the page. It tried a host named `ws`
+* **Blocked popups:** `authenticateViaPopup` gives a `401` if the browser blocks the popup, where it never ended
+* **Closing a client:** `close` closes its HTTP client too
 * **Dependencies:** Requires `angel3_auth` 10.4.0
 
 ## 10.2.0

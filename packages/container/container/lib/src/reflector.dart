@@ -188,7 +188,7 @@ abstract class ReflectedFunction {
       other.returnType == returnType &&
       const ListEquality<ReflectedParameter>().equals(
         other.parameters,
-        other.parameters,
+        parameters,
       ) &&
       other.isGetter == isGetter &&
       other.isSetter == isSetter;

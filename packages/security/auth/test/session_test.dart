@@ -538,6 +538,26 @@ void main() {
     });
   });
 
+  test('forceBasicAuth answers a preflight, and no other OPTIONS', () async {
+    var app = Angel(), ran = 0;
+    app.all(
+      '/',
+      (req, res) => 'ran ${++ran}',
+      middleware: [forceBasicAuth<User>()],
+    );
+    var got = await send(
+      app,
+      'OPTIONS',
+      '/',
+      headers: {'access-control-request-method': 'GET'},
+    );
+    expect(got.status, 204);
+    expect(got.body, isEmpty);
+    expect((await send(app, 'OPTIONS', '/')).status, 401);
+    expect((await send(app, 'GET', '/')).status, 401);
+    expect(ran, 0);
+  });
+
   test('a Future that gives no user is no user', () async {
     var app = Angel();
     app.container.registerFactory<Future<ApiClient?>>((container) async {

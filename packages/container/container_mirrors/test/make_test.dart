@@ -62,7 +62,78 @@ void main() {
     test("does not hide errors thrown by a dependency's constructor", () {
       expect(() => container.make<NamedFailing>(), throwsA(isA<StateError>()));
     });
+
+    test('does not hide an ArgumentError or an UnsupportedError of one', () {
+      expect(() => container.make<NamedMailer>(), throwsArgumentError);
+      expect(() => container.make<NamedPrinter>(), throwsUnsupportedError);
+      // Of a dependency of the one left out otherwise.
+      expect(() => container.make<NamedOffice>(), throwsArgumentError);
+    });
+
+    test("does not hide one of a dependency's factory", () {
+      container.registerFactory<Mailer>(
+        (_) => throw UnsupportedError('No mail here.'),
+      );
+      expect(() => container.make<NamedMailer>(), throwsUnsupportedError);
+      expect(() => container.make<NamedOffice>(), throwsUnsupportedError);
+    });
+
+    test('tells errors of a constructor from those of a reflector', () {
+      Object errorOf(void Function() make) {
+        try {
+          make();
+        } catch (e) {
+          return e;
+        }
+        return fail('It did not throw.');
+      }
+
+      expect(
+        Container.isUnconstructible(errorOf(container.make<Mailer>)),
+        isFalse,
+      );
+      expect(
+        Container.isUnconstructible(errorOf(container.make<Shape>)),
+        isTrue,
+      );
+      expect(
+        Container.isUnconstructible(ArgumentError('Of any other.')),
+        isTrue,
+      );
+    });
   });
+}
+
+class Mailer {
+  Mailer() {
+    throw ArgumentError('The SMTP host is empty.');
+  }
+}
+
+class NamedMailer {
+  final Mailer? mailer;
+  NamedMailer({this.mailer});
+}
+
+class Printer {
+  Printer() {
+    throw UnsupportedError('There is no printer.');
+  }
+}
+
+class NamedPrinter {
+  final Printer? printer;
+  NamedPrinter({this.printer});
+}
+
+class Office {
+  final Mailer mailer;
+  Office(this.mailer);
+}
+
+class NamedOffice {
+  final Office? office;
+  NamedOffice({this.office});
 }
 
 class Node {

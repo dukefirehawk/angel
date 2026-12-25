@@ -18,6 +18,7 @@
 
 ### Fixes in 10.4.0
 
+* **Preflights of `forceBasicAuth`:** It answers a CORS preflight with an empty `204`, as the other checks do, where it was a `401`. `cors()` answers one first, unless `preflightContinue` is set
 * **Users that are `null`:** With a nullable `User` type, `null` registered in the container of a request is no user. It passed `requireAuthentication` without a JWT, and a login with the right password was a `401`. Nor is there a user if a factory of the request throws a `401`, or if a `Future` of the user that the app finds itself gives `null`
 * **Users found by a middleware:** A `Future<User>` in the container of the request is its user for `requireAuthentication`, the checks and the hooks, before that of a JWT. Checks were a `401` without a JWT
 * **Roles during a login:** In a `tokenCallback`, `req.authorities` is of the user who signs in. It was of the user of the JWT the request came with, or a `401` without one

@@ -40,6 +40,17 @@ class WebSockets extends BaseWebSocketClient {
   }) {
     var ctrl = StreamController<String>();
     var wnd = window.open(url, 'angel_client_auth_popup');
+    if (wnd == null) {
+      // Blocked by the browser, as one opened by no click of the user.
+      ctrl
+        ..addError(
+          AngelHttpException.notAuthenticated(
+            message: errorMessage ?? 'The browser blocked the popup window.',
+          ),
+        )
+        ..close();
+      return ctrl.stream;
+    }
     Timer? timer;
     late JSFunction listener;
 
@@ -59,7 +70,7 @@ class WebSockets extends BaseWebSocketClient {
 
     timer = Timer.periodic(Duration(milliseconds: 500), (_) {
       if (ctrl.isClosed) return;
-      if (wnd != null && wnd.closed) {
+      if (wnd.closed) {
         ctrl.addError(
           AngelHttpException.notAuthenticated(
             message: errorMessage ?? 'Authentication via popup window failed.',

@@ -113,4 +113,20 @@ void main() {
     expect(reflector.reflectType(Greeter)!.name, 'Greeter');
     expect(reflector.reflectType(DateTime)!.name, 'DateTime');
   });
+
+  test('functions are equal only with the same parameters', () {
+    ReflectedFunction of(List<String> names) => StaticReflectedFunction('f', [
+      for (var name in names)
+        StaticReflectedParameter(
+          name,
+          StaticReflectedType('String', String),
+          isRequired: true,
+          isNamed: false,
+        ),
+    ]);
+    expect(of(['a']), of(['a']));
+    expect(of(['a']), isNot(of(['b'])));
+    expect(of(['a']), isNot(of(['a', 'b'])));
+    expect(of([]), isNot(of(['a'])));
+  });
 }

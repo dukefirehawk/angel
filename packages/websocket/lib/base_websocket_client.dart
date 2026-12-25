@@ -148,7 +148,8 @@ abstract class BaseWebSocketClient extends BaseAngelClient {
         return u;
       }
     } else {
-      return _toWsUri(u.replace(scheme: Uri.base.scheme));
+      // Of the page, in a browser.
+      return _toWsUri(Uri.base.resolveUri(u));
     }
   }
 
@@ -162,12 +163,13 @@ abstract class BaseWebSocketClient extends BaseAngelClient {
     _reconnectInterval = reconnectInterval ?? Duration(seconds: 10);
   }
 
-  /// Closes the socket and the services of this client, which does not
+  /// Closes the socket, the services and the HTTP client, and does not
   /// reconnect after it.
   @override
   Future close() async {
     if (_closed) return;
     _closed = true;
+    client.close();
     on._close();
     for (var service in _services) {
       await service.close();
@@ -751,38 +753,42 @@ class WebSocketsService<Id, Data> extends Service<Id, Data?> {
         _onAllEvents.add(event);
 
         if (event.eventName == indexedEvent) {
-          var d = event.data;
-          var transformed = WebSocketEvent(
-            eventName: event.eventName,
-            data: d is Iterable ? d.map(deserialize).toList() : null,
-          );
-          if (transformed.data != null) {
-            _onIndexed.add(transformed.data!);
-          }
+          _emit(_onIndexed, () {
+            var d = event.data;
+            return d is Iterable ? d.map(deserialize).toList() : null;
+          }, orNull: false);
           return;
         }
 
-        var transformed = transformEvent(event).data;
-
-        switch (event.eventName) {
-          case readEvent:
-            _onRead.add(transformed);
-            break;
-          case createdEvent:
-            _onCreated.add(transformed);
-            break;
-          case modifiedEvent:
-            _onModified.add(transformed);
-            break;
-          case updatedEvent:
-            _onUpdated.add(transformed);
-            break;
-          case removedEvent:
-            _onRemoved.add(transformed);
-            break;
-        }
+        var stream = switch (event.eventName) {
+          readEvent => _onRead,
+          createdEvent => _onCreated,
+          modifiedEvent => _onModified,
+          updatedEvent => _onUpdated,
+          removedEvent => _onRemoved,
+          _ => null,
+        };
+        if (stream != null) _emit(stream, () => transformEvent(event).data);
       }
     });
+  }
+
+  /// Adds what [read] gives to [stream], or, as the services of the REST
+  /// clients do, the error it throws, as of a [deserializer] that cannot read
+  /// what the server sent: the app could not catch it otherwise.
+  static void _emit<T>(
+    StreamController<T> stream,
+    T? Function() read, {
+    bool orNull = true,
+  }) {
+    T? value;
+    try {
+      value = read();
+    } catch (e, st) {
+      stream.addError(e, st);
+      return;
+    }
+    if (value != null || orNull) stream.add(value as T);
   }
 
   /// Sends the given [action] on the [socket].
