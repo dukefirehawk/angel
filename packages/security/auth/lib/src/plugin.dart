@@ -516,7 +516,7 @@ class AngelAuth<User> {
       if (session != null && identical(session.owner, owner)) {
         // The token of a `tokenCallback` that logs its user in with its own.
         if (!session.isPending) return;
-        session.token = token;
+        session.token = session.issued = token;
         container.replaceSingleton<AuthToken>(token);
         _sessionChanged(req);
         return;
@@ -1141,7 +1141,9 @@ class AngelAuth<User> {
               token,
               result,
             );
-            // As the callback may have changed it; it may not be JSON.
+            // As the callback may have changed it, or logged the user in with
+            // one of its own; it may not be JSON.
+            token = _state(req)?.session?.issued ?? token;
             jwt = token.serialize(_hs256);
           } catch (_) {
             undo();
@@ -1174,7 +1176,7 @@ class AngelAuth<User> {
             throw AngelHttpException.notAuthenticated();
           }
           if (!isKept) {
-            token = session.token;
+            token = session.issued;
             jwt = token.serialize(_hs256);
           }
 
@@ -1381,6 +1383,11 @@ class _Session<User> {
   final User user;
   AuthToken token;
 
+  /// The token whose JWT a login answers with: the one it began with, or that
+  /// its `tokenCallback` logged the user in with, but not one that a handler
+  /// only registered for the request.
+  AuthToken issued;
+
   /// Whether a `tokenCallback` may refuse it yet.
   bool isPending;
 
@@ -1400,7 +1407,7 @@ class _Session<User> {
     this.token, {
     this.isPending = false,
     this.outer,
-  });
+  }) : issued = token;
 }
 
 /// What the JWT of a request gives, or the 401 it fails with.

@@ -28,6 +28,7 @@
 * **Renewed JWTs:** `POST /auth/token` keeps the lifespan of a JWT shorter than `jwtLifeSpan`, where it became the default; a longer one still does. `authenticate`, for a user who is signed in already, does the same, and keeps the JWT's payload
 * **`exp` claims:** A JWT whose `exp` is before its `iat` is a `401`, where it was valid for ever, as is one whose `exp` is not a number
 * **Refused logins:** A `tokenCallback` that throws leaves the request as it was before the login, if you catch the error: the refused user is no longer in its container, passes no check, and gets no `token` cookie of a `login` in the callback, nor are `onLogin` and `onLogout` told of what the callback did
+* **Logging in with a token of your own:** If a `tokenCallback` calls `login` with its own token for the same user, the answer and `callback` get the JWT of that token, as the cookie does. They got another, of the default lifespan and without its payload
 * **Login after `logout`:** In the same request, `authenticate` checks the credentials, where it answered with the user who logged out, and the new user is of that request too
 * **The `token` cookie:** It lasts as long as its JWT, also if a `tokenCallback` changed the `lifeSpan`, and 400 days if only that JWT never expires. A login after a `logout`, or another login, in the same request sets it
 * **Deleted users:** A `deserializer` that throws a `404`, as the `read` of a service does, makes a JWT a `401`, and `login` and `loginById` a `403`

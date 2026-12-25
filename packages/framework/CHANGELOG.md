@@ -1,5 +1,11 @@
 # Change Log
 
+## 10.5.1
+
+### Fixes in 10.5.1
+
+* **Multipart bodies:** A `multipart/form-data` body with a part whose `Content-Disposition` is not `form-data`, such as `attachment`, is a `400`, as RFC 7578 requires. Such a part was accepted as an uploaded file, or as a field if it had no filename ([#232](https://github.com/dart-backend/angel/issues/232))
+
 ## 10.5.0
 
 ### Breaking changes in 10.5.0

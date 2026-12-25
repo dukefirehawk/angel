@@ -101,7 +101,7 @@ app.post('/auth/any', auth.authenticate(['local', 'basic']));
 
 Once a strategy succeeds, `authenticate` issues a JWT and sets the `token` cookie. Then it answers in the first way that applies, from the `AngelAuthOptions` you pass it:
 
-1. **`tokenCallback`**, given the `AuthToken` and the user. If it returns something other than `null`, that is the answer. Otherwise the login continues, with any changes the callback made to the token.
+1. **`tokenCallback`**, given the `AuthToken` and the user. If it returns something other than `null`, that is the answer. Otherwise the login continues, with any changes the callback made to the token, or with the token that it gave `login`, if it called that for the same user.
 2. **`callback`**, given the JWT, such as `confirmPopupAuthentication()` (see [Popup authentication](#popup-authentication)).
 3. **`successRedirect`**: a redirect to it.
 4. **JSON**: `{"data": user, "token": jwt}`, if the request accepts JSON and `canRespondWithJson` is `true`, which is the default.

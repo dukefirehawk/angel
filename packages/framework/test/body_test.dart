@@ -362,6 +362,77 @@ void main() {
       ),
     );
   });
+
+  // RFC 7578, section 4.2: the disposition of each part is form-data.
+  for (var (name, disposition) in [
+    ('an attachment of a file', 'attachment; name="f"; filename="a.bin"'),
+    ('an inline file', 'inline; name="f"; filename="a.bin"'),
+    ('an attachment of no filename', 'attachment; name="f"'),
+    ('an inline part of no filename', 'inline; name="f"'),
+    ('an attachment of no name', 'attachment'),
+    ('a disposition that starts as form-data', 'form-data-x; name="f"'),
+  ]) {
+    for (var isLater in [false, true]) {
+      test('a multipart body with $name is a 400'
+          '${isLater ? ', also after a valid part' : ''}', () async {
+        var req = await rawRequest(
+          'multipart/form-data; boundary=XYZ',
+          '${isLater ? '--XYZ\r\n'
+                        'Content-Disposition: form-data; name="a"\r\n\r\n'
+                        'value\r\n' : ''}'
+              '--XYZ\r\n'
+              'Content-Disposition: $disposition\r\n\r\n'
+              'data\r\n'
+              '--XYZ--\r\n',
+        );
+        await expectLater(
+          req.parseBody(),
+          throwsA(
+            isA<AngelHttpException>()
+                .having((e) => e.statusCode, 'status', 400)
+                .having(
+                  (e) => e.message,
+                  'message',
+                  startsWith('Invalid multipart body: '),
+                ),
+          ),
+        );
+      });
+    }
+  }
+
+  test('the case of a form-data disposition does not matter', () async {
+    var req = await rawRequest(
+      'multipart/form-data; boundary=XYZ',
+      '--XYZ\r\n'
+          'Content-Disposition: FORM-DATA; name="a"\r\n\r\n'
+          'value\r\n'
+          '--XYZ\r\n'
+          'Content-Disposition: Form-Data; name="f"; filename="a.bin"\r\n\r\n'
+          'data\r\n'
+          '--XYZ--\r\n',
+    );
+    await req.parseBody();
+    expect(req.bodyAsMap, {'a': 'value'});
+    expect(req.uploadedFiles!.single.filename, 'a.bin');
+    expect(await req.uploadedFiles!.single.readAsBytes(), utf8.encode('data'));
+  });
+
+  test('a form-data part of no name is not a 400', () async {
+    var req = await rawRequest(
+      'multipart/form-data; boundary=XYZ',
+      '--XYZ\r\n'
+          'Content-Disposition: form-data\r\n\r\n'
+          'ignored\r\n'
+          '--XYZ\r\n'
+          'Content-Disposition: form-data; filename="a.bin"\r\n\r\n'
+          'data\r\n'
+          '--XYZ--\r\n',
+    );
+    await req.parseBody();
+    expect(req.bodyAsMap, isEmpty);
+    expect(req.uploadedFiles!.single.filename, 'a.bin');
+  });
 }
 
 class Todo {

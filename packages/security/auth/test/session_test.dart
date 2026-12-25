@@ -1024,6 +1024,87 @@ void sessions<U>(String kind) => group('$kind:', () {
       });
     }
 
+    for (var (kind, isOwn) in [
+      ('logs in with', true),
+      ('logs in with in a login of its own', true),
+      ('registers', false),
+    ]) {
+      for (var signedIn in [false, true]) {
+        test(
+          'answers with ${isOwn ? '' : 'its JWT, not '}the one that its '
+          'tokenCallback $kind${signedIn ? ', of a user who was signed in' : ''}',
+          () async {
+            late AuthToken own;
+            FutureOr<Object?> callback(
+              RequestContext req,
+              ResponseContext res,
+              AuthToken token,
+              U user,
+            ) async {
+              own = AuthToken(
+                userId: token.userId,
+                lifeSpan: 5000,
+                payload: {'mine': 1},
+              );
+              if (kind == 'registers') {
+                req.container!.replaceSingleton<AuthToken>(own);
+              } else if (kind == 'logs in with') {
+                await auth.login(own, req, res);
+              } else {
+                await auth.authenticate(
+                  'local',
+                  AngelAuthOptions<U>(
+                    canRespondWithJson: false,
+                    tokenCallback: (req, res, token, user) async {
+                      await auth.login(own, req, res);
+                      return null;
+                    },
+                  ),
+                )(req, res);
+              }
+              return null;
+            }
+
+            app
+              ..post(
+                '/json',
+                auth.authenticate(
+                  'local',
+                  AngelAuthOptions<U>(tokenCallback: callback),
+                ),
+                middleware: [if (signedIn) requireRole('editor')],
+              )
+              ..post(
+                '/callback',
+                auth.authenticate(
+                  'local',
+                  AngelAuthOptions<U>(
+                    tokenCallback: callback,
+                    callback: (req, res, jwt) => {'token': jwt},
+                  ),
+                ),
+                middleware: [if (signedIn) requireRole('editor')],
+              );
+            for (var path in ['/json', '/callback']) {
+              var got = await send(
+                app,
+                'POST',
+                path,
+                cookie: signedIn ? jwtOf('bob') : null,
+                body: login('bob'),
+              );
+              expect(got.status, 200);
+              var jwt = (json.decode(got.body) as Map)['token'] as String;
+              expect(got.cookies.single.value, jwt);
+              var token = AuthToken.parse(jwt);
+              expect(token.payload, isOwn ? {'mine': 1} : isEmpty);
+              expect(token.lifeSpan < 6000, isOwn);
+            }
+          },
+        );
+      }
+    }
+
     test('tells onLogin of one in its tokenCallback once accepted', () async {
       await run([
         authenticate((req, res, token, user) async {

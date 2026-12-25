@@ -491,6 +491,15 @@ abstract class RequestContext<RawRequest> {
               message: 'Invalid multipart body: ${e.message}',
             );
           }
+          // As RFC 7578, section 4.2, requires of every part. Its case does
+          // not matter (RFC 2183, section 2).
+          if (part.contentDisposition.value.toLowerCase() != 'form-data') {
+            throw AngelHttpException.badRequest(
+              message:
+                  'Invalid multipart body: the Content-Disposition of a part '
+                  'is not form-data.',
+            );
+          }
           if (part.isBinary) {
             _uploadedFiles.add(
               UploadedFile(
