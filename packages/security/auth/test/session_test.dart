@@ -15,13 +15,28 @@ void main() {
   sessions<User>('typed');
   sessions<dynamic>('untyped');
 
-  for (var mounted in [false, true]) {
-    test('a map of the ${mounted ? 'parent ' : ''}app is no user', () async {
+  for (var (kind, mounted, injected) in [
+    for (var kind in ['singleton', 'factory', 'lazy singleton'])
+      for (var mounted in [false, true])
+        for (var injected in [false, true]) (kind, mounted, injected),
+  ]) {
+    test('a $kind of the ${mounted ? 'parent ' : ''}app is no user'
+        '${injected ? ', once injected' : ''}', () async {
       var parent = Angel();
       var app = mounted ? Angel() : parent;
-      parent.container.registerSingleton<Map<String, dynamic>>({
-        'id': 'settings',
-      });
+      var settings = <String, dynamic>{'id': 'settings'};
+      switch (kind) {
+        case 'singleton':
+          parent.container.registerSingleton<Map<String, dynamic>>(settings);
+        case 'factory':
+          parent.container.registerFactory<Map<String, dynamic>>(
+            (_) => {...settings},
+          );
+        default:
+          parent.container.registerLazySingleton<Map<String, dynamic>>(
+            (_) => {...settings},
+          );
+      }
       var auth = AngelAuth<Map<String, dynamic>>(
         jwtKey: 'key',
         serializer: (user) => user['id'] as String,
@@ -34,6 +49,13 @@ void main() {
       );
       // The container of a request is a child of that of the parent.
       await parent.configure(auth.configureServer);
+      // A lazy singleton is kept in the container that asks for it first.
+      if (injected) {
+        app.fallback((req, res) {
+          expect(req.container!.make<Map<String, dynamic>>(), settings);
+          return true;
+        });
+      }
       var posts = app.use('/posts', MapService()) as HookedService;
       posts.beforeAll(
         restrictToOwner(
@@ -49,7 +71,28 @@ void main() {
           middleware: [requireAuthentication<Map<String, dynamic>>()],
         )
         ..get('/role', (req, res) => 'ok', middleware: [requireRole('user')])
-        ..post('/login', auth.authenticate('local'));
+        ..post('/login', auth.authenticate('local'))
+        ..post(
+          '/refused',
+          (req, res) => 'ok',
+          middleware: [
+            (req, res) async {
+              var refused = auth.authenticate(
+                'local',
+                AngelAuthOptions(
+                  tokenCallback: (req, res, token, user) =>
+                      throw AngelHttpException.forbidden(),
+                ),
+              );
+              await expectLater(
+                () => refused(req, res),
+                throwsA(isA<AngelHttpException>()),
+              );
+              return true;
+            },
+            requireAuthentication<Map<String, dynamic>>(),
+          ],
+        );
       if (mounted) parent.mount('/sub', app);
       var at = mounted ? '/sub' : '';
 
@@ -65,12 +108,48 @@ void main() {
       expect(got.status, 401);
       expect(got.cookies, isEmpty);
 
+      got = await send(parent, 'POST', '$at/refused', body: login('bob'));
+      expect(got.status, 401);
+      expect(got.cookies, isEmpty);
+
       got = await send(parent, 'POST', '$at/login', body: login('bob'));
       expect(got.status, 200);
       var jwt = got.cookies.single.value;
       got = await send(parent, 'GET', '$at/user', cookie: jwt);
       expect(got.body, '{"id":"bob"}');
       expect((await send(parent, 'GET', '$at/posts', cookie: jwt)).body, '[]');
+    });
+  }
+
+  for (var lazy in [false, true]) {
+    test('a ${lazy ? 'lazy singleton' : 'factory'} of the request is its user, '
+        'and one of the app is not asked', () async {
+      var app = Angel();
+      app.container.registerFactory<User>((_) => fail('It ran.'));
+      var auth = AngelAuth<User>(
+        jwtKey: 'key',
+        serializer: (user) => user.id,
+        deserializer: (id) => users[id]!,
+      );
+      await app.configure(auth.configureServer);
+      app
+        ..fallback((req, res) {
+          if (req.headers!.value('x-user') case var id?) {
+            User make(_) => users[id]!;
+            lazy
+                ? req.container!.registerLazySingleton<User>(make)
+                : req.container!.registerFactory<User>(make);
+          }
+          return true;
+        })
+        ..get(
+          '/user',
+          (RequestContext req, res) => req.container!.make<User>(),
+          middleware: [requireAuthentication<User>()],
+        );
+      expect((await send(app, 'GET', '/user')).status, 401);
+      var got = await send(app, 'GET', '/user', headers: {'x-user': 'alice'});
+      expect(got.body, '{"id":"alice"}');
     });
   }
 

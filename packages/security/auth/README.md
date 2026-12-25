@@ -278,7 +278,16 @@ app.authenticateViaPopup('/auth/google').listen((jwt) {
 - **`OPTIONS` is checked.** `requireAuthentication` and the role and permission checks let every `OPTIONS` request through, so a handler registered with `app.all` ran without a login. Now they answer a CORS preflight with an empty 204, and any other `OPTIONS` request needs a user who is allowed. Run `cors()` before the checks, as with `app.fallback(cors())`, so that preflights get their headers. If you have an `OPTIONS` handler of your own behind a check, move it before the check.
 - **Short-lived JWTs stay short-lived.** `POST /auth/token` gave every JWT the default lifespan. A JWT with a shorter `lifeSpan`, as set in a `tokenCallback`, now keeps it. One with a longer `lifeSpan` still gets the default, unless you raise `maxRenewedLifeSpan`.
 - **`logout` leaves no user.** Handlers after `logout` had the user who logged out. Now the request has none, and checks answer 401. Read the user in a handler before it, or listen to `onLogout`.
-- **A user in the app's container is no user of a request.** A singleton of your `User` type in `app.container`, such as a `Map` of settings, was taken for the user of every request, so that checks passed without a JWT. It no longer is. Tests that sign a user in so should register it in the container of the request, as in a middleware.
+- **A user in the app's container is no user of a request.** A singleton or factory of your `User` type in `app.container`, such as a `Map` of settings or a guest user, was taken for the user of every request: checks passed without a JWT, and a login with a wrong password got one. It no longer is. If a factory there works out the user of each request, as from a header, or a test signs a user in so, register the user in the container of the request instead:
+
+  ```dart
+  app.fallback((req, res) async {
+    var user = await findUserOf(req);
+    if (user != null) req.container!.registerSingleton<User>(user);
+    return true;
+  });
+  ```
+
 - **`restrictToOwner` around another hooked service.** The read that checks the owner now goes through the inner service's hooks as the user's own, not as an internal call. If those hooks refuse the user a `read`, `modify`, `update` and `remove` of their own records are a 403: allow them to `read`, or put `restrictToOwner` on the inner service.
 
 ## Upgrading to 10.3.0

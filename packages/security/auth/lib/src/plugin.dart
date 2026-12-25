@@ -250,7 +250,7 @@ class AngelAuth<User> {
       (container) => _storedAuthoritiesOf(container.make<RequestContext>()),
     );
 
-    if (User != dynamic && appContainer.hasSingleton<User>()) {
+    if (User != dynamic && appContainer.has<User>()) {
       _log.warning(
         'The container of the app has a $User, which is no user of a request: '
         'give AngelAuth a type of its own, as handlers that inject a $User '
@@ -374,9 +374,14 @@ class AngelAuth<User> {
   }) {
     var container = req.container!;
     var types = {_typeOf(user), AuthToken, _State<User>, _JwtResult<User>};
+    // Not a user that a lazy singleton of the app made for the request, which
+    // would be taken for one registered for it when put back.
+    bool isKept(Type type) =>
+        container.hasSingleton(type) &&
+        (type != _typeOf(user) || registeredFor(req, type) != null);
     var before = {
       for (var type in types)
-        type: container.hasSingleton(type) ? (container.make(type),) : null,
+        type: isKept(type) ? (container.make(type),) : null,
     };
     var cookies = [...res.cookies];
 

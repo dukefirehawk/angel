@@ -7,8 +7,8 @@ class Container {
   final Reflector reflector;
   final Map<Type, dynamic> _singletons = {};
   final Map<Type, dynamic Function(Container)> _factories = {};
-  // Types registered here with registerLazySingleton.
-  final Set<Type> _lazyTypes = {};
+  // Types of the singletons here that a factory of registerLazySingleton made.
+  final Set<Type> _madeTypes = {};
   final Map<String, dynamic> _namedSingletons = {};
   final Container? _parent;
 
@@ -85,6 +85,32 @@ class Container {
     return false;
   }
 
+  /// Whether an injection of the given type is registered in this container,
+  /// or in a parent of it that is below [ancestor]: one of [ancestor], or of
+  /// its own parents, does not count. It runs no factory.
+  ///
+  /// Nor does a singleton that a factory of [registerLazySingleton] made: it
+  /// counts where that factory is registered. If [ancestor] is no parent of
+  /// this container, all of its parents count.
+  ///
+  /// It tells what is registered for a request, whose container is a child of
+  /// that of the app, from what the app gives every request.
+  bool hasBelow<T>(Container ancestor, [Type? type]) {
+    var t2 = type ?? T, end = ancestor._current;
+    for (
+      Container? search = _current;
+      search != null && !identical(search, ancestor) && !identical(search, end);
+      search = search._parent
+    ) {
+      if (search._factories.containsKey(t2) ||
+          (search._singletons.containsKey(t2) &&
+              !search._madeTypes.contains(t2))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Determines if the container has a named singleton with the given [name].
   bool hasNamed(String name) {
     var current = _current;
@@ -147,10 +173,12 @@ class Container {
     Container? search = this;
 
     while (search != null) {
-      // A lazy singleton made by another container belongs to that one: a
-      // child calls the factory again, to get its own.
+      // A lazy singleton that the container of its factory made belongs to
+      // that one: a child calls the factory again, to get its own.
       if (search._singletons.containsKey(t2) &&
-          (identical(search, this) || !search._lazyTypes.contains(t2))) {
+          (identical(search, this) ||
+              !search._madeTypes.contains(t2) ||
+              !search._factories.containsKey(t2))) {
         // Find a singleton, if any.
         return search._singletons[t2];
       } else if (search._factories.containsKey(t2)) {
@@ -280,9 +308,11 @@ class Container {
     registerFactory<T>((container) {
       var r = f(container);
       container.registerSingleton<T>(r, as: as);
+      container._current._madeTypes.add(
+        as ?? (T == dynamic ? r.runtimeType : T),
+      );
       return r;
     }, as: as);
-    _lazyTypes.add(as ?? T);
     return f;
   }
 
@@ -350,7 +380,7 @@ class Container {
   ///
   /// Returns [object].
   T replaceSingleton<T>(T object, {Type? as}) {
-    _current._singletons.remove(as ?? (T == dynamic ? object.runtimeType : T));
+    unregisterSingleton(as ?? (T == dynamic ? object.runtimeType : T));
     return registerSingleton<T>(object, as: as);
   }
 
@@ -360,9 +390,10 @@ class Container {
   /// One of a parent stays, and is what [make] gives then, as does a factory:
   /// one of [registerLazySingleton] makes a new singleton when next asked.
   bool unregisterSingleton<T>([Type? type]) {
-    var singletons = _current._singletons, t2 = type ?? T;
-    if (!singletons.containsKey(t2)) return false;
-    singletons.remove(t2);
+    var current = _current, t2 = type ?? T;
+    if (!current._singletons.containsKey(t2)) return false;
+    current._singletons.remove(t2);
+    current._madeTypes.remove(t2);
     return true;
   }
 

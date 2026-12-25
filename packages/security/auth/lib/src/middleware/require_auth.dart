@@ -96,6 +96,7 @@ Future<bool> _hasUser<User>(RequestContext req) async {
     return true;
   }
   if (!container.has<Future<User>>()) return false;
-  await container.makeAsync<User>();
+  // Not makeAsync, which prefers a User of the container of the app.
+  await container.make<Future<User>>();
   return true;
 }

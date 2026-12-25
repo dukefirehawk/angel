@@ -42,6 +42,32 @@ void main() {
       container.unregisterSingleton<String>();
       expect(container.make<String>(), 'factory');
     });
+
+    for (var made in [false, true]) {
+      test('goes before a lazy singleton${made ? ' made already' : ''}, '
+          'also of children', () {
+        container.registerLazySingleton<String>((_) => 'lazy');
+        var child = container.createChild();
+        if (made) expect(container.make<String>(), 'lazy');
+        container.replaceSingleton<String>('a');
+        expect(container.make<String>(), 'a');
+        expect(child.make<String>(), 'a');
+        expect(child.createChild().make<String>(), 'a');
+        container.runScoped(() => expect(container.make<String>(), 'a'));
+      });
+    }
+
+    test('of a lazy singleton ends with unregisterSingleton', () {
+      var count = 0;
+      container
+        ..registerLazySingleton<int>((_) => ++count)
+        ..replaceSingleton<int>(-1)
+        ..unregisterSingleton<int>();
+      expect(container.make<int>(), 1);
+      // A child has one of its own again.
+      expect(container.createChild().make<int>(), 2);
+      expect(container.make<int>(), 1);
+    });
   });
 
   group('unregisterSingleton', () {
@@ -92,6 +118,62 @@ void main() {
     expect(container.hasSingleton(String), isTrue);
     expect(container.hasSingleton<int>(), isFalse);
     expect(container.createChild().hasSingleton<String>(), isFalse);
+  });
+
+  group('hasBelow', () {
+    late Container child;
+    setUp(() => child = container.createChild());
+
+    test('is of what is registered below the ancestor', () {
+      var grandchild = child.createChild();
+      expect(grandchild.hasBelow<String>(container), isFalse);
+      child.registerSingleton<String>('a');
+      expect(grandchild.hasBelow<String>(container), isTrue);
+      expect(grandchild.hasBelow(container, String), isTrue);
+      expect(grandchild.hasBelow<String>(child), isFalse);
+      expect(child.hasBelow<String>(child), isFalse);
+      expect(child.hasBelow<String>(Container(const EmptyReflector())), isTrue);
+    });
+
+    test('runs no factory', () {
+      container.registerFactory<String>((_) => fail('It ran.'));
+      expect(child.hasBelow<String>(container), isFalse);
+      child.registerFactory<String>((_) => fail('It ran.'));
+      expect(child.hasBelow<String>(container), isTrue);
+    });
+
+    test('counts a lazy singleton where it is registered', () {
+      container.registerLazySingleton<String>((_) => 'lazy');
+      expect(child.make<String>(), 'lazy');
+      expect(child.hasSingleton<String>(), isTrue);
+      expect(child.hasBelow<String>(container), isFalse);
+      child.replaceSingleton<String>('a');
+      expect(child.hasBelow<String>(container), isTrue);
+
+      child.registerLazySingleton<int>((_) => 1);
+      expect(child.hasBelow<int>(container), isTrue);
+      child.make<int>();
+      expect(child.hasBelow<int>(container), isTrue);
+    });
+
+    test('in a scope, counts what the scope has', () {
+      child.runScoped(() {
+        child.registerSingleton<String>('a');
+        expect(child.hasBelow<String>(container), isTrue);
+      });
+      expect(child.hasBelow<String>(container), isFalse);
+      container.runScoped(() {
+        container.registerSingleton<String>('a');
+        expect(container.createChild().hasBelow<String>(container), isFalse);
+      });
+    });
+  });
+
+  test('children get a singleton registered beside a lazy one', () {
+    container
+      ..registerSingleton<String>('a')
+      ..registerLazySingleton<String>((_) => 'lazy');
+    expect(container.createChild().make<String>(), 'a');
   });
 
   test('in a scope, they are of the scope', () {

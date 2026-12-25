@@ -5,6 +5,11 @@
 ### New in 10.3.0
 
 * **Replacing singletons:** `Container.replaceSingleton` registers a singleton in place of the one a container has, `unregisterSingleton` removes it, and `hasSingleton` tells whether the container itself has one. They never change a parent: in a scope of `runScoped`, they end with it. `angel3_auth` 10.4.0 needs them
+* **`hasBelow`:** `Container.hasBelow` tells whether a type is registered in a container or its parents, up to a given one. It tells what is registered for a request from what the app gives every request. `angel3_auth` 10.4.0 needs it
+
+### Fixes in 10.3.0
+
+* **Singleton beside a lazy one:** If a container has both a singleton that you registered and a `registerLazySingleton` of the same type, its children get your singleton, as the container does. They ran the lazy factory
 
 ## 10.2.0
 

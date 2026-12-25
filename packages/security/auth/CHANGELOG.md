@@ -7,7 +7,7 @@
 * **Breaking:** `requireAuthentication` and the role and permission checks no longer let every `OPTIONS` request through, which ran a handler of `app.all` without a login. A CORS preflight is answered with an empty `204`; any other `OPTIONS` request needs an allowed user. Run `cors()` before the checks, and put an `OPTIONS` handler of your own before them
 * **Breaking:** On a `HookedService` that wraps another, the hooks of the inner one see the request when `restrictToOwner` reads a record to check its owner, where they saw an internal call. A user who may not `read` there can no longer `modify`, `update` or `remove` their own records: allow them to `read`, or put `restrictToOwner` on the inner service. The hooks of a service inside a `service.map` still see an internal call
 * **Breaking:** `logout` leaves the request without a user: a handler after it that reads the user, and every check, gets a `401`, or fails, where it had the user who logged out. Read the user before `logout`
-* **Breaking:** A singleton of the `User` type in the container of the app is no longer taken for the user of every request, which passed checks and logins without a JWT. Register the user of a request in its own container, as tests may
+* **Breaking:** A singleton or factory of the `User` type in the container of the app is no longer taken for the user of a request: it passed checks without a JWT, and a login with a wrong password got a JWT. If such a factory works out the user of each request, register the user in the container of the request instead, as in a middleware
 
 ### New in 10.4.0
 
