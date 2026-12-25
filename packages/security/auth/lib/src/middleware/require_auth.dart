@@ -90,13 +90,14 @@ Future<bool> _hasUser<User>(RequestContext req) async {
       : auth.registeredUser(req, User);
   if (known != null) return true;
   if (auth is AngelAuth<User> && auth.userType == User) {
-    if (auth.isSignedIn(req)) return true;
+    if (auth.isSignedIn(req) || await auth.findUser(req)) return true;
     if (auth.getJwt(req) == null) return false;
     await auth.userOf(req);
     return true;
   }
   if (!container.has<Future<User>>()) return false;
   // Not makeAsync, which prefers a User of the container of the app.
-  await container.make<Future<User>>();
-  return true;
+  // One that gives `null` found no user.
+  Object? user = await container.make<Future<User>>();
+  return user != null;
 }

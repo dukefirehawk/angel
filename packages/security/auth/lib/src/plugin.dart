@@ -303,16 +303,55 @@ class AngelAuth<User> {
     var state = _state(req);
     if (state != null &&
         state.session == null &&
-        !req.container!.hasSingleton(type)) {
+        !_isRegisteredSince(req, type)) {
       return null;
     }
     return registeredFor(req, type);
+  }
+
+  /// Whether a singleton of [type] was registered for [req], which was logged
+  /// out, since then: in the container that the logout was in, or in a scope
+  /// of it, but not in one outside that, as of a logout of a scope.
+  bool _isRegisteredSince(RequestContext req, Type type) =>
+      req.container!.hasSingletonUpTo(_State<User>, type);
+
+  /// Set in the zone of the `Future<User>` of a request, to the request, as it
+  /// may read the user of the JWT itself.
+  static final Object _findingKey = Object();
+
+  /// Finds the user of a `Future<User>` that a handler registered for [req],
+  /// as by an API key, which goes before its JWT, and makes it that of the
+  /// request. Returns whether there is one: none of `null`, or of a `401`, or
+  /// of a request that was logged out.
+  @internal
+  Future<bool> findUser(RequestContext req) async {
+    if (User == dynamic ||
+        isLoggedOut(req) ||
+        identical(Zone.current[_findingKey], req) ||
+        !isRegisteredFor(req, Future<User>)) {
+      return false;
+    }
+    User? user;
+    try {
+      user = await runZoned(
+        () => req.container!.make<Future<User>>(),
+        zoneValues: {_findingKey: req},
+      );
+    } on AngelHttpException catch (e) {
+      if (e.statusCode != 401) rethrow;
+    }
+    if (user == null || isLoggedOut(req)) return false;
+    req.container!.replaceSingleton<User>(user, overridable: true);
+    return true;
   }
 
   /// The user of [req], of its JWT if it has none yet, or a 401.
   @internal
   Future<User> userOf(RequestContext req) async {
     if (_userOfRequest(req) case (var user,)) return user;
+    if (await findUser(req)) {
+      if (_userOfRequest(req) case (var user,)) return user;
+    }
     return (await req.container!.makeAsync<_AuthResult<User>>()).user;
   }
 
@@ -339,7 +378,7 @@ class AngelAuth<User> {
   AuthToken? _registeredToken(RequestContext req) {
     var container = req.container;
     if (container == null || !container.has<AuthToken>()) return null;
-    if (isLoggedOut(req) && !container.hasSingleton<AuthToken>()) return null;
+    if (isLoggedOut(req) && !_isRegisteredSince(req, AuthToken)) return null;
     return container.make<AuthToken>();
   }
 
@@ -696,6 +735,7 @@ class AngelAuth<User> {
   Future<_Session<User>> _sessionOf(RequestContext req) async {
     var container = req.container!;
     var known = _userOfRequest(req);
+    if (known == null && await findUser(req)) known = _userOfRequest(req);
 
     // The session, unless the request has got another user since, as a
     // WebSocket that signs in.
@@ -1065,8 +1105,14 @@ class AngelAuth<User> {
           var session = _state(req)?.session;
           var isKept = identical(session, login);
           // Of a new login, once it is accepted, however it is answered; not
-          // of a user who is signed in already.
-          if (!hasExisting && isKept) _tell(req, _onLogin, result);
+          // of a user who is signed in already. If the callback signed the
+          // same user in again, once: not if that was told of.
+          if (!hasExisting &&
+              (isKept ||
+                  (session?.token.userId == userId &&
+                      !login.events.any((e) => identical(e.$1, _onLogin))))) {
+            _tell(req, _onLogin, result);
+          }
           if (answer != null) return answer;
 
           // The callback logged the user out, as one who is suspended: the JWT
@@ -1180,12 +1226,13 @@ class AngelAuth<User> {
     var container = req.container;
     if (container == null) return null;
     if (_userOfRequest(req) case (var user,)) return user;
-    // As requireAuthentication: of an app that this did not configure, or a
-    // request of no JWT, there is no user to read.
-    if (!container.has<Future<_AuthResult<User>>>() || getJwt(req) == null) {
-      return null;
-    }
     try {
+      if (await findUser(req)) return _userOfRequest(req)?.$1;
+      // As requireAuthentication: of an app that this did not configure, or a
+      // request of no JWT, there is no user to read.
+      if (!container.has<Future<_AuthResult<User>>>() || getJwt(req) == null) {
+        return null;
+      }
       return await userOf(req);
     } on AngelHttpException catch (e) {
       if (e.statusCode == 401) return null;

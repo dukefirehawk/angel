@@ -7,7 +7,7 @@
 * **Cookies of other sites:** On an app with a `User` in its container, the `token` cookie signed a socket in without `allowedOrigins`, so that another site could open one as your user. It is ignored there too, and `authenticate` is no longer a `409`
 * **Signing in after a logout:** A socket that a handler signed out with `AngelAuth.logout` can sign in again, as any user
 * **Expiry:** A socket is closed when the JWT it is signed in with now expires, also after a handler signs it in or logs it out, which had no effect on it
-* **Reconnecting:** A client whose last sign-in is newer than its `authToken` reconnects with the JWT of that sign-in, not with `authToken`, which may be of an earlier user. If the server refuses that JWT, the client uses `authToken` again if it is of the same user, or else stays signed out until you set another
+* **Reconnecting:** A client whose last sign-in is newer than its `authToken` reconnects with the JWT of that sign-in, not with `authToken`, which may be of an earlier user. Once that JWT expires, or the server refuses it, the client uses `authToken` again if it is of the same user, or else stays signed out until you set another
 * **Untyped `AngelAuth`:** `authenticate` signs the socket in. The client was sent `authenticated`, but every check was a `401`
 * **Dependencies:** Requires `angel3_auth` 10.4.0
 

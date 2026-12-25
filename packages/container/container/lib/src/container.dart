@@ -373,6 +373,25 @@ class Container {
   bool hasSingleton<T>([Type? type]) =>
       _current._singletons.containsKey(type ?? T);
 
+  /// Whether this container, or a parent of it, has a singleton of the given
+  /// type, up to and with the nearest that has one of the type [end], which
+  /// is the last looked in, or any parent if none has. It runs no factory.
+  ///
+  /// It tells what was registered since [end] was, as in a scope, from what
+  /// parents had before it.
+  bool hasSingletonUpTo<T>(Type end, [Type? type]) {
+    var t2 = type ?? T;
+    for (
+      Container? search = _current;
+      search != null;
+      search = search._parent
+    ) {
+      if (search._singletons.containsKey(t2)) return true;
+      if (search._singletons.containsKey(end)) return false;
+    }
+    return false;
+  }
+
   /// Whether this container itself has a singleton of the given type that
   /// [registerSingleton] may replace, of an `overridable` [replaceSingleton].
   bool isOverridable<T>([Type? type]) =>

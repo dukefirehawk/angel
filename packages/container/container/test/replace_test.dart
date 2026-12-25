@@ -141,6 +141,25 @@ void main() {
     expect(container.createChild().hasSingleton<String>(), isFalse);
   });
 
+  test('hasSingletonUpTo looks no further than the container of another', () {
+    var child = container.createChild(), grandchild = child.createChild();
+    container.registerSingleton<String>('a');
+    expect(grandchild.hasSingletonUpTo<String>(int), isTrue);
+    child.registerSingleton<int>(1);
+    expect(grandchild.hasSingletonUpTo<String>(int), isFalse);
+    expect(container.hasSingletonUpTo<String>(int), isTrue);
+    child.registerSingleton<String>('b');
+    expect(grandchild.hasSingletonUpTo<String>(int), isTrue);
+    expect(grandchild.hasSingletonUpTo(int, String), isTrue);
+    child.runScoped(() {
+      child.registerSingleton<int>(2);
+      expect(child.hasSingletonUpTo<String>(int), isFalse);
+    });
+    // A factory is no singleton, and does not run.
+    grandchild.registerFactory<bool>((_) => fail('It ran.'));
+    expect(grandchild.hasSingletonUpTo<bool>(int), isFalse);
+  });
+
   group('hasBelow', () {
     late Container child;
     setUp(() => child = container.createChild());

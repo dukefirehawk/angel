@@ -291,13 +291,32 @@ abstract class BaseWebSocketClient extends BaseAngelClient {
   /// meanwhile: by default, that of the last sign-in the server accepted, if
   /// any, unless [authToken] has changed since.
   @protected
-  String? get jwtOnConnect => authToken == _authTokenOfJwt ? _jwt : null;
+  String? get jwtOnConnect {
+    if (authToken != _authTokenOfJwt) return null;
+    var jwt = _jwt;
+    // Not one that has expired, if [authToken] signs the same user in.
+    if (jwt != null && _hasExpired(jwt) && _authTokenOfSameUser != null) {
+      return null;
+    }
+    return jwt;
+  }
+
+  /// [authToken], if it is of the user of the last sign-in the server accepted,
+  /// which was since it was set, and has not expired.
+  String? get _authTokenOfSameUser {
+    var token = authToken;
+    if (token == null || token.isEmpty || token != _authTokenOfJwt) return null;
+    var user = _claimsOf(token)['sub'];
+    return user != null && user == _acceptedUser && !_hasExpired(token)
+        ? token
+        : null;
+  }
 
   /// The JWT that the upgrade request of a new socket is sent with, if the
   /// client can: [authToken], or, once the server has accepted a sign-in
   /// since that was set, the JWT of that, which may be of another user.
   ///
-  /// Once the server refuses that JWT, as when it has expired, it is
+  /// Once that JWT has expired, or the server refuses it, it is
   /// [authToken] again if that is of the same user, or else `null`, until
   /// [authToken] changes: the client connects signed out, and never as an
   /// earlier user.
@@ -306,9 +325,8 @@ abstract class BaseWebSocketClient extends BaseAngelClient {
     var token = authToken;
     if (token == null || token.isEmpty) return null;
     if (token != _authTokenOfJwt) return token;
-    if (_acceptedJwt case var jwt?) return jwt;
-    var user = _claimsOf(token)['sub'];
-    return user != null && user == _acceptedUser ? token : null;
+    if (_acceptedJwt case var jwt? when !_hasExpired(jwt)) return jwt;
+    return _authTokenOfSameUser;
   }
 
   /// Whether [error], of [getConnectedWebSocket], says that the server refused
@@ -355,20 +373,25 @@ abstract class BaseWebSocketClient extends BaseAngelClient {
 
   /// The [authToken] of when the sign-in was sent that the server accepted
   /// with [token], and forgets it, and those before it, which were answered
-  /// earlier: of the same JWT, or else of the same user, as the server may
-  /// send another back.
+  /// earlier: the last of the same JWT, as one before it may have been refused,
+  /// or else of the same user, as the server may send another back.
   String? _authTokenOfAccepted(String token) {
     var user = _claimsOf(token)['sub'];
-    var i = _signInsSent.indexWhere((sent) => sent.$1 == token);
+    // Answered already, by an earlier answer of the same JWT.
+    if (_signInsSent.isEmpty) {
+      return user != null && user == _acceptedUser
+          ? _authTokenOfJwt
+          : authToken;
+    }
+    var i = _signInsSent.lastIndexWhere((sent) => sent.$1 == token);
     if (i < 0) {
-      i = _signInsSent.indexWhere((sent) {
+      i = _signInsSent.lastIndexWhere((sent) {
         var jwt = sent.$1;
         return user != null && jwt is String && _claimsOf(jwt)['sub'] == user;
       });
     }
     // Of a server that names the user otherwise: the first.
     if (i < 0) i = 0;
-    if (_signInsSent.isEmpty) return authToken;
     var sentWith = _signInsSent[i].$2;
     _signInsSent.removeRange(0, i + 1);
     return sentWith;
@@ -528,7 +551,15 @@ abstract class BaseWebSocketClient extends BaseAngelClient {
                 if (error.statusCode case 401 || 403 || 409) {
                   _refusedJwt = jwt;
                   if (_jwt == jwt) _jwt = null;
-                  if (error.statusCode == 401) _forgetAccepted(jwt);
+                  if (error.statusCode == 401) {
+                    _forgetAccepted(jwt);
+                    // As of a clock that differs from that of the server.
+                    var token = _authTokenOfSameUser;
+                    if (token != null && token != jwt) {
+                      _signingInWith = token;
+                      _send(socket, _authenticateAction(token));
+                    }
+                  }
                 }
               }
               _onError.add(error);
@@ -541,8 +572,8 @@ abstract class BaseWebSocketClient extends BaseAngelClient {
                 if (authResult.token case var token?) {
                   _jwt = token;
                   _acceptedJwt = token;
-                  _acceptedUser = _claimsOf(token)['sub'];
                   _authTokenOfJwt = _authTokenOfAccepted(token);
+                  _acceptedUser = _claimsOf(token)['sub'];
                 }
               }
               _onAuthenticated.add(authResult);

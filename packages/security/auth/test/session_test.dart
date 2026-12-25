@@ -338,6 +338,37 @@ void main() {
       });
     });
 
+    test('has the user registered after a logout in a scope too', () async {
+      await signedIn((req, res) async {
+        var container = req.container!;
+        Future<Object> check() async {
+          try {
+            await requireAuthentication<User>()(req, res);
+            return (await req.authorities).roles.single;
+          } on AngelHttpException catch (e) {
+            return e.statusCode;
+          }
+        }
+
+        await auth.logout()(req, res);
+        expect(await container.runScoped(check), 401);
+        container
+          ..registerSingleton<User>(users['bob']!)
+          ..registerSingleton<AuthToken>(AuthToken(userId: 'bob'));
+        expect(await check(), 'editor');
+        expect(await container.runScoped(check), 'editor');
+        await container.runScoped(() async {
+          expect(auth.currentToken(req)!.userId, 'bob');
+          // A logout of the scope is of what is outside it.
+          await auth.logout()(req, res);
+          expect(await check(), 401);
+          expect(auth.currentToken(req), isNull);
+          expect(await container.runScoped(check), 401);
+        });
+        expect(await check(), 'editor');
+      });
+    });
+
     test('lets handlers register their own after a refused login', () async {
       await signedIn((req, res) async {
         var refused = auth.authenticate(
@@ -377,6 +408,156 @@ void main() {
       // Of both changes, each with the user of then.
       expect(told, ['bob', 'bob']);
     });
+  });
+
+  group('a Future of the user that a middleware registers', () {
+    late Angel app;
+    late AngelAuth<User> auth;
+    late RequestHandler register;
+    late List<String> out;
+
+    setUp(() async {
+      app = Angel();
+      auth = AngelAuth<User>(
+        jwtKey: 'key',
+        serializer: (user) => user.id,
+        deserializer: (id) => users[id]!,
+        enforceIp: false,
+      );
+      auth.strategies['local'] = LocalAuthStrategy(
+        (username, password) => users[username],
+      );
+      await app.configure(auth.configureServer);
+      out = [];
+      auth.onLogout.listen((user) => out.add(user.id));
+      register = (req, res) {
+        var key = req.headers!.value('x-key');
+        if (key == null) return true;
+        req.container!.registerLazySingleton<Future<User>>(
+          (_) async => key == 'bad'
+              ? throw AngelHttpException.notAuthenticated()
+              : key == 'down'
+              ? throw AngelHttpException.unavailable()
+              : User(key),
+        );
+        return true;
+      };
+      app.fallback((req, res) => register(req, res));
+      var posts = app.use('/posts', MapService()) as HookedService;
+      posts.beforeAll(restrictToOwner(field: 'by', idOf: (User u) => u.id));
+      for (var by in ['key', 'bob', 'alice']) {
+        await posts.create(<String, dynamic>{'by': by});
+      }
+      app
+        ..get(
+          '/user',
+          (RequestContext req, res) => req.container!.makeAsync<User>(),
+          middleware: [requireAuthentication<User>()],
+        )
+        ..get('/role', (req, res) => 'ok', middleware: [requireRole('editor')])
+        ..get('/out', (RequestContext req, ResponseContext res) async {
+          await auth.logout()(req, res);
+          return requireAuthentication<User>()(req, res);
+        });
+    });
+
+    Future<Got> get(String path, {String? key, String? as}) => send(
+      app,
+      'GET',
+      path,
+      headers: {'x-key': ?key},
+      cookie: as == null ? null : AuthToken(userId: as).serialize(auth.hmac),
+    );
+
+    for (var as in [null, 'bob']) {
+      test(
+        'is the user${as == null ? '' : ', and not that of a JWT'}',
+        () async {
+          var got = await get('/posts', key: 'key', as: as);
+          expect(got.body, contains('"by":"key"'));
+          expect(got.body, isNot(contains('bob')));
+          expect((await get('/user', key: 'key', as: as)).body, '{"id":"key"}');
+          // The roles are of a token, which is of another user, or none.
+          expect((await get('/role', key: 'key', as: as)).status, 401);
+          expect((await get('/out', key: 'key', as: as)).status, 401);
+          expect(out, ['key']);
+        },
+      );
+
+      test(
+        'that is a 401 is no user${as == null ? '' : ', but the JWT has '
+                  'one'}',
+        () async {
+          var got = await get('/posts', key: 'bad', as: as);
+          expect(got.status, as == null ? 401 : 200);
+          if (as != null) expect(got.body, contains('"by":"bob"'));
+          expect((await get('/posts', key: 'down', as: as)).status, 503);
+        },
+      );
+    }
+
+    test('of the user of the JWT has its roles', () async {
+      expect((await get('/role', key: 'bob', as: 'bob')).status, 200);
+      expect((await get('/role', key: 'alice', as: 'alice')).status, 403);
+    });
+
+    test('may read the JWT itself', () async {
+      register = (req, res) {
+        req.container!.registerLazySingleton<Future<User>>((container) async {
+          var token = await container.makeAsync<AuthToken>();
+          await req.authorities;
+          return User(token.userId, {'editor'});
+        });
+        return true;
+      };
+      expect((await get('/posts')).status, 401);
+      expect((await get('/role')).status, 401);
+      var got = await get('/posts', as: 'alice');
+      expect(got.body, contains('"by":"alice"'));
+      expect(got.body, isNot(contains('bob')));
+      expect((await get('/role', as: 'alice')).status, 200);
+      expect((await get('/user', as: 'alice')).body, '{"id":"alice"}');
+    });
+
+    test('gives way to a login', () async {
+      app.post('/login', (RequestContext req, ResponseContext res) async {
+        await auth.authenticate(
+          'local',
+          AngelAuthOptions(canRespondWithJson: false),
+        )(req, res);
+        return auth.currentUser(req);
+      });
+      var got = await send(
+        app,
+        'POST',
+        '/login',
+        headers: {'x-key': 'key'},
+        body: login('bob'),
+      );
+      expect(got.body, '{"id":"bob"}');
+    });
+  });
+
+  test('a Future that gives no user is no user', () async {
+    var app = Angel();
+    app.container.registerFactory<Future<ApiClient?>>((container) async {
+      var key = container.make<RequestContext>().headers!.value('x-key');
+      return key == null ? null : ApiClient(key);
+    });
+    app
+      ..get(
+        '/',
+        (req, res) => 'ok',
+        middleware: [requireAuthentication<ApiClient?>()],
+      )
+      ..get('/ask', (req, res) async {
+        var ask = requireAuthentication<ApiClient?>() as Function;
+        return '${await ask(req, res, throwError: false)}';
+      });
+    expect((await send(app, 'GET', '/')).status, 401);
+    expect((await send(app, 'GET', '/ask')).body, '"false"');
+    var headers = {'x-key': 'k'};
+    expect((await send(app, 'GET', '/', headers: headers)).status, 200);
   });
 
   for (var type in ['none', 'of another type']) {
@@ -657,6 +838,33 @@ void sessions<U>(String kind) => group('$kind:', () {
         }
         expect(called, isFalse);
       });
+    }
+
+    for (var how in ['signIn', 'authenticate']) {
+      for (var out in [false, true]) {
+        test('whose tokenCallback signs its user in, by $how'
+            '${out ? ' after a logout' : ''}, is told of once', () async {
+          auth.strategies['guest'] = LocalAuthStrategy<U>(
+            (username, password) => users['bob'] as U?,
+          );
+          var got = await run([
+            authenticate((req, res, token, user) async {
+              if (out) await auth.logout()(req, res);
+              if (how == 'signIn') {
+                auth.signIn(req, token, const User('bob', {'viewer'}) as U);
+              } else {
+                await auth.authenticate(
+                  'guest',
+                  AngelAuthOptions<U>(canRespondWithJson: false),
+                )(req, res);
+              }
+            }),
+          ]);
+          expect(got.body, how == 'signIn' ? '"bob viewer"' : '"bob editor"');
+          expect(cookieOf(got), 'bob');
+          expect(events, [if (out) 'out bob', 'in bob']);
+        });
+      }
     }
 
     for (var how in ['loginById', 'signIn', 'authenticate']) {

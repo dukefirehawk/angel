@@ -21,6 +21,19 @@ class Member extends User {
   Member(super.id);
 }
 
+/// A client that signs each socket in with [expired], and not as it is upgraded.
+class LateClient extends c.WebSockets {
+  final String expired;
+  LateClient(super.baseUrl, this.expired)
+    : super(reconnectInterval: const Duration(milliseconds: 20));
+
+  @override
+  String? get jwtOnConnect => expired;
+
+  @override
+  String? get jwtOnUpgrade => null;
+}
+
 void main() {
   signIns<User>('typed');
   signIns<dynamic>('untyped');
@@ -34,12 +47,16 @@ void signIns<U>(String kind) => group('$kind:', () {
   late Uri url;
   late AngelWebSocket sockets;
 
+  var isDown = false;
+
   setUp(() async {
+    isDown = false;
     app = Angel();
     auth = AngelAuth<U>(
       jwtKey: 'key',
       serializer: (user) => (user as User).id,
-      deserializer: (id) => Member(id) as U,
+      deserializer: (id) =>
+          isDown ? throw AngelHttpException.unavailable() : Member(id) as U,
       authoritiesOf: (user, token) => Authorities(roles: {(user as User).id}),
       enforceIp: false,
     );
@@ -373,8 +390,10 @@ void signIns<U>(String kind) => group('$kind:', () {
       'reconnects with authToken once the JWT of the same user has expired',
       () async {
         await switched(lifeSpan: 500, user: 'a');
-        expect(await reconnected(() async {}), 401);
-        expect(await reconnected(), 'a');
+        for (var i = 0; i < 2; i++) {
+          expect(await reconnected(i == 0 ? () async {} : null), 'a');
+        }
+        expect(errors, isEmpty);
       },
     );
 
@@ -398,18 +417,72 @@ void signIns<U>(String kind) => group('$kind:', () {
           );
           if (user == 'a') {
             expect(await reconnected(() async {}), 'a');
-            expect(sent, ['a', 'a', 'a']);
+            expect(sent, ['a', 'a']);
             return;
           }
           await Future<void>.delayed(const Duration(milliseconds: 900));
-          // Once, as it is refused, and then none, but never as `a`.
-          expect(sent.take(3), ['a', 'b', null]);
-          expect(sent.skip(3), everyElement(isNull));
+          // None, but never as `a`.
+          expect(sent.length, greaterThan(1));
+          expect(sent.skip(1), everyElement(isNull));
           client.authToken = jwtOf('c');
           expect(await reconnected(() async {}), 'c');
         },
       );
     }
+
+    test('signs the open socket in with authToken once the server refuses the '
+        'JWT of the same user', () async {
+      await start();
+      // Of a client whose clock is behind that of the server.
+      var late = LateClient(
+        '${url.replace(scheme: 'http')}',
+        AuthToken(
+          userId: 'a',
+          lifeSpan: 1000,
+          issuedAt: DateTime.now().subtract(const Duration(hours: 1)),
+        ).serialize(auth.hmac),
+      )..authToken = jwtOf('a');
+      client = late;
+      addTearDown(client.close);
+      errors = [];
+      client.onError.listen((e) => errors.add(e.statusCode));
+      await client.connect(timeout: const Duration(seconds: 5));
+      var authenticated = client.onAuthenticated.first;
+      client.authenticateViaJwt(jwtOf('a'));
+      await authenticated.timeout(const Duration(seconds: 3));
+      errors.clear();
+      expect(await reconnected(), 'a');
+      expect(errors, [401]);
+    });
+
+    test(
+      'reconnects as a sign-in that was accepted once tried again',
+      () async {
+        await start();
+        var connected = sockets.onConnection.first;
+        client = c.WebSockets(
+          '${url.replace(scheme: 'http')}',
+          reconnectInterval: const Duration(milliseconds: 20),
+        );
+        addTearDown(client.close);
+        await client.connect(timeout: const Duration(seconds: 5));
+        await connected;
+        client.authToken = jwtOf('a');
+        isDown = true;
+        var b = jwtOf('b');
+        var refused = client.onError.first;
+        client.authenticateViaJwt(b);
+        expect((await refused).statusCode, 503);
+        isDown = false;
+        client.authToken = jwtOf('c');
+        var authenticated = client.onAuthenticated.first;
+        client.authenticateViaJwt(b);
+        await authenticated.timeout(const Duration(seconds: 3));
+        for (var i = 0; i < 2; i++) {
+          expect(await reconnected(), 'b');
+        }
+      },
+    );
 
     test('keeps its JWT while the server cannot be reached', () async {
       var down = false;
