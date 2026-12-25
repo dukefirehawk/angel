@@ -131,15 +131,19 @@ Releases of single packages, listed in full in each package's `CHANGELOG.md`:
 * Performance improvements for `angel3_framework:10.3.0` and `angel3_route:10.2.0`
 * ORM: Requires PostgreSQL 16 or later
 * ORM: UUID primary keys, JSON columns of `@serializable` classes, SQLite migrations, and a database for each tenant
+* Roles and permissions in `angel3_auth` 10.3.0, as with `requireRole`, `@RequireRole` and `restrictToOwner`
+* Framework 10.5.0: mounted apps start and close with the app they are mounted on, and annotations of your own can add a middleware to a controller. It has breaking changes: read its [change log](packages/framework/CHANGELOG.md) before upgrading
+* Security: in production, the text of unexpected errors is not sent to the client, and the fields that `validate` removes no longer reach a service (`angel3_framework` 10.5.0)
+* WebSocket: sockets are signed in with the JWT of their upgrade request, and closed once it expires. `angel3_websocket` 10.2.0 has breaking changes: read its [change log](packages/websocket/CHANGELOG.md) before upgrading
 
 ### Coming in the next release
 
-These changes are in this repository, but not on pub.dev yet. `angel3_framework` 10.5.0 and `angel3_auth` 10.4.0 have breaking changes: read the change logs of the [framework](packages/framework/CHANGELOG.md) and of [auth](packages/security/auth/CHANGELOG.md) before upgrading.
+These changes are in this repository, but not on pub.dev yet. `angel3_auth` 10.4.0 and `angel3_container` 10.3.0 have breaking changes: read the change logs of [auth](packages/security/auth/CHANGELOG.md) and of the [container](packages/container/container/CHANGELOG.md) before upgrading.
 
-* Roles and permissions in `angel3_auth`, as with `requireRole`, `@RequireRole` and `restrictToOwner`
-* Framework: mounted apps start and close with the app they are mounted on, and annotations of your own can add a middleware to a controller
-* Security: in production, the text of unexpected errors is not sent to the client, and the fields that `validate` removes no longer reach a service
-* WebSocket: sockets are signed in with the JWT of their upgrade request, and refused once it expires
+* `angel3_auth` 10.4.0: `OPTIONS` requests no longer pass the login and role checks, except that CORS preflights are answered, and `logout` leaves the request without a user
+* `angel3_container` 10.3.0: the singletons and factories of a container can be replaced
+* `angel3_framework` 10.5.1: a multipart body with a part that is not `form-data` is a 400
+* `angel3_websocket` 10.2.1: a socket is closed when the JWT it is signed in with now expires, and can sign in again after a logout
 
 ### What is in the pipeline?
 
