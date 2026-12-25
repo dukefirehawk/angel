@@ -228,7 +228,7 @@ An app has one `AngelAuth`, of one `User` type: a second one throws in `configur
 
 ### Logging out
 
-`logout` expires the `token` cookie, tells `onLogout` of the request's user, of its JWT, and redirects to `successRedirect` if you give one. No handler after it runs once it has redirected. Without a `successRedirect`, it goes on to the handlers after it, which answer the request; on a route of its own, it would answer 404. The request has no user after it, so read the user before; a login after it signs in the new one.
+`logout` expires the `token` cookie, tells `onLogout` of the request's user, of its JWT, and redirects to `successRedirect` if you give one. No handler after it runs once it has redirected. Without a `successRedirect`, it goes on to the handlers after it, which answer the request; on a route of its own, it would answer 404. The request has no user and no `AuthToken` after it, so read them before; a login after it signs in the new one. A user of a type other than that of your `AngelAuth`, which the app finds itself, as an `ApiClient` by an API key, isn't logged out.
 
 ```dart
 app.post('/auth/logout', auth.logout(AngelAuthOptions(successRedirect: '/')));
@@ -289,7 +289,7 @@ app.authenticateViaPopup('/auth/google').listen((jwt) {
   });
   ```
 
-- **`restrictToOwner` around another hooked service.** The read that checks the owner now goes through the inner service's hooks as the user's own, not as an internal call. If those hooks refuse the user a `read`, `modify`, `update` and `remove` of their own records are a 403: allow them to `read`, or put `restrictToOwner` on the inner service.
+- **`restrictToOwner` around another hooked service.** The read that checks the owner now goes through the inner service's hooks as the user's own, not as an internal call. If those hooks refuse the user a `read`, `modify`, `update` and `remove` of their own records are a 403: allow them to `read`, or put `restrictToOwner` on the inner service. If those hooks remove the owner field from what clients get, every record is a 404, the user's own too: put `restrictToOwner` on the inner service, where it reads the record without those hooks.
 
 ## Upgrading to 10.3.0
 

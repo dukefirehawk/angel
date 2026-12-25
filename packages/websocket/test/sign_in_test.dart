@@ -314,6 +314,33 @@ void signIns<U>(String kind) => group('$kind:', () {
       }
     });
 
+    test('is that of a handler in an app after another of the same '
+        'AngelAuth', () async {
+      for (var i = 0; i < 2; i++) {
+        if (i > 0) {
+          await http.close();
+          app = Angel();
+          http = AngelHttp(app, useZone: false);
+          sockets = AngelWebSocket(app);
+        }
+        await start();
+        var (socket, _) = await connect();
+        auth.signIn(
+          socket.request,
+          tokenOf('b', lifeSpan: 500),
+          Member('b') as U,
+        );
+        expect(await closes(socket), isTrue, reason: 'app $i');
+        // One that lasts longer, in place of it.
+        (socket, _) = await connect({
+          'authorization': 'Bearer ${jwtOf('a', lifeSpan: 500)}',
+        });
+        await auth.logout()(socket.request, socket.response);
+        await auth.loginById('b', socket.request, socket.response);
+        expect(await closes(socket), isFalse, reason: 'app $i');
+      }
+    });
+
     test('is not that of a token that a handler registers', () async {
       var socket = await connectAs('a', lifeSpan: 500);
       socket.request.container!.registerSingleton<AuthToken>(tokenOf('a'));

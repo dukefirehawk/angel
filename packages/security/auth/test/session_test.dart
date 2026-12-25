@@ -357,6 +357,313 @@ void main() {
     });
   });
 
+  test('onSessionChange tells of an app after others that shut down', () async {
+    var auth = AngelAuth<User>(
+      jwtKey: 'key',
+      serializer: (user) => user.id,
+      deserializer: (id) => users[id]!,
+      enforceIp: false,
+    );
+    var told = <String?>[];
+    var listening = auth.onSessionChange.listen(
+      (req) => told.add(auth.currentUser(req)?.id),
+    );
+    for (var id in ['alice', 'bob']) {
+      var app = Angel();
+      await app.configure(auth.configureServer);
+      app.get('/', (RequestContext req, ResponseContext res) async {
+        await auth.loginById(id, req, res);
+        return 'ok';
+      });
+      expect((await send(app, 'GET', '/')).status, 200);
+      await app.runShutdownHooks();
+    }
+    expect(told, ['alice', 'bob']);
+    await listening.cancel();
+  });
+
+  group('after a logout,', () {
+    late AngelAuth<User> auth;
+
+    /// What [handler] answers, of an app of [auth].
+    Future<Object?> run(
+      Future<Object?> Function(RequestContext req, ResponseContext res) handler,
+    ) async {
+      var app = Angel();
+      auth = AngelAuth<User>(
+        jwtKey: 'key',
+        serializer: (user) => user.id,
+        deserializer: (id) => users[id]!,
+        authoritiesOf: (user, token) => Authorities.fromClaims(token.payload),
+        enforceIp: false,
+      );
+      auth.strategies['local'] = LocalAuthStrategy(
+        (username, password) => users[username],
+      );
+      await app.configure(auth.configureServer);
+      app.post('/', handler);
+      var got = await send(app, 'POST', '/', body: login('bob'));
+      expect(got.status, 200, reason: got.body);
+      return json.decode(got.body);
+    }
+
+    AuthToken tokenOf(String id) => AuthToken(
+      userId: id,
+      payload: {
+        'roles': ['of $id'],
+      },
+    );
+
+    Future<Object?> idOf(FutureOr<Object?> Function() get) async {
+      try {
+        return switch (await get()) {
+          AuthToken token => token.userId,
+          User user => user.id,
+          ApiClient client => client.id,
+          Authorities authorities => authorities.roles.join(),
+          var other => other,
+        };
+      } on AngelHttpException catch (e) {
+        return e.statusCode;
+      }
+    }
+
+    Future<Object?> check<T>(RequestContext req, ResponseContext res) async =>
+        await (requireAuthentication<T>() as Function)(
+          req,
+          res,
+          throwError: false,
+        );
+
+    Future<Object?> token(RequestContext req) =>
+        idOf(() => req.container!.makeAsync<AuthToken>());
+
+    for (var kind in ['of a login', 'singleton', 'factory', 'lazy singleton']) {
+      for (var scoped in [false, true]) {
+        test('no handler gets the token $kind'
+            '${scoped ? ', of a scope' : ''}', () async {
+          var got = await run((req, res) async {
+            var container = req.container!;
+            if (kind == 'of a login') {
+              await auth.login(tokenOf('alice'), req, res);
+            } else {
+              container.registerSingleton<User>(users['alice']!);
+            }
+            switch (kind) {
+              case 'singleton':
+                container.registerSingleton<AuthToken>(tokenOf('alice'));
+              case 'factory':
+                container.registerFactory<AuthToken>((_) => tokenOf('alice'));
+              case 'lazy singleton':
+                container.registerLazySingleton<AuthToken>(
+                  (_) => tokenOf('alice'),
+                );
+            }
+            var before = await token(req);
+            Future<List<Object?>> out() async {
+              await auth.logout()(req, res);
+              var after = [await token(req), auth.currentToken(req)];
+              // Of a login since, as another.
+              await auth.login(tokenOf('bob'), req, res);
+              return [
+                ...after,
+                await token(req),
+                await idOf(() => req.authorities),
+              ];
+            }
+
+            return [
+              before,
+              ...scoped ? await container.runScoped(out) : await out(),
+              await token(req),
+            ];
+          });
+          expect(got, [
+            'alice',
+            401,
+            null,
+            'bob',
+            'of bob',
+            scoped ? 'alice' : 'bob',
+          ]);
+        });
+      }
+
+      test('the token $kind is back once the login is refused', () async {
+        var got = await run((req, res) async {
+          if (kind == 'of a login') {
+            await auth.login(tokenOf('alice'), req, res);
+          } else {
+            var container = req.container!
+              ..registerSingleton<User>(users['alice']!);
+            switch (kind) {
+              case 'singleton':
+                container.registerSingleton<AuthToken>(tokenOf('alice'));
+              case 'factory':
+                container.registerFactory<AuthToken>((_) => tokenOf('alice'));
+              case 'lazy singleton':
+                container.registerLazySingleton<AuthToken>(
+                  (_) => tokenOf('alice'),
+                );
+            }
+          }
+          Object? within;
+          var refused = auth.authenticate(
+            'local',
+            AngelAuthOptions(
+              tokenCallback: (req, res, token_, user) async {
+                await auth.logout()(req, res);
+                within = await token(req);
+                throw AngelHttpException.forbidden();
+              },
+            ),
+          );
+          await expectLater(
+            () => refused(req, res),
+            throwsA(isA<AngelHttpException>()),
+          );
+          return [within, await token(req), await idOf(() => req.authorities)];
+        });
+        expect(got, [401, 'alice', 'of alice']);
+      });
+    }
+
+    test('a login of a user registered since gets its token', () async {
+      var got = await run((req, res) async {
+        req.container!
+          ..registerSingleton<User>(users['alice']!)
+          ..registerFactory<AuthToken>((_) => tokenOf('alice'));
+        await auth.logout()(req, res);
+        req.container!.registerSingleton<User>(users['bob']!);
+        await auth.login(tokenOf('bob'), req, res);
+        return [await token(req), await idOf(() => req.authorities)];
+      });
+      expect(got, ['bob', 'of bob']);
+    });
+
+    test('a user is refused with a 403 for a role it lacks', () async {
+      var got = await run((req, res) async {
+        req.container!
+          ..registerSingleton<User>(users['alice']!)
+          ..registerFactory<AuthToken>((_) => tokenOf('alice'));
+        await auth.logout()(req, res);
+        await auth.login(tokenOf('bob'), req, res);
+        return [
+          await idOf(() => requireRole('admin')(req, res)),
+          await idOf(() => requireRole('of bob')(req, res)),
+        ];
+      });
+      expect(got, [403, true]);
+    });
+
+    for (var kind in [
+      'singleton',
+      'factory',
+      'lazy singleton',
+      'Future',
+      'factory of a Future',
+      'lazy Future',
+    ]) {
+      void register(RequestContext req, String id) {
+        var user = users[id]!, container = req.container!;
+        switch (kind) {
+          case 'singleton':
+            container.registerSingleton<User>(user);
+          case 'factory':
+            container.registerFactory<User>((_) => user);
+          case 'lazy singleton':
+            container.registerLazySingleton<User>((_) => user);
+          case 'Future':
+            container.registerSingleton<Future<User>>(Future.value(user));
+          case 'factory of a Future':
+            container.registerFactory<Future<User>>((_) async => user);
+          default:
+            container.registerLazySingleton<Future<User>>((_) async => user);
+        }
+      }
+
+      test('a user registered since as a $kind counts, until another '
+          'logout', () async {
+        var got = await run((req, res) async {
+          await auth.login(tokenOf('alice'), req, res);
+          await auth.logout()(req, res);
+          var out = await check<User>(req, res);
+          register(req, 'bob');
+          var since = [
+            await check<User>(req, res),
+            auth.currentUser(req)?.id,
+            await idOf(() => req.container!.makeAsync<User>()),
+            // It has no token.
+            await idOf(() => req.authorities),
+          ];
+          await auth.logout()(req, res);
+          return [
+            out,
+            ...since,
+            await check<User>(req, res),
+            await idOf(() => req.container!.makeAsync<User>()),
+          ];
+        });
+        expect(got, [false, true, 'bob', 'bob', 401, false, 401]);
+      });
+
+      test('a user registered before as a $kind does not count', () async {
+        for (var scoped in [false, true]) {
+          var got = await run((req, res) async {
+            register(req, 'alice');
+            Future<List<Object?>> out() async {
+              await auth.logout()(req, res);
+              return [
+                await check<User>(req, res),
+                await auth.findUser(req),
+                auth.currentUser(req)?.id,
+                await idOf(() => req.container!.makeAsync<User>()),
+              ];
+            }
+
+            return scoped ? await req.container!.runScoped(out) : await out();
+          });
+          expect(got, [false, false, null, 401], reason: 'scoped: $scoped');
+        }
+      });
+    }
+
+    test('a Future that was asked for before it does not count', () async {
+      var got = await run((req, res) async {
+        var alice = Completer<User>();
+        req.container!.registerSingleton<Future<User>>(alice.future);
+        var finding = auth.findUser(req);
+        // Before it is known, so of no user.
+        await auth.login(tokenOf('bob'), req, res);
+        await auth.logout()(req, res);
+        alice.complete(users['alice']);
+        return [await finding, auth.currentUser(req)?.id];
+      });
+      expect(got, [false, null]);
+    });
+
+    test('a user of another type stays, as logout is not of it', () async {
+      for (var isFuture in [false, true]) {
+        for (var scoped in [false, true]) {
+          var got = await run((req, res) async {
+            isFuture
+                ? req.container!.registerFactory<Future<ApiClient>>(
+                    (_) async => ApiClient('key'),
+                  )
+                : req.container!.registerSingleton<ApiClient>(ApiClient('key'));
+            Future<Object?> out() async {
+              await auth.logout()(req, res);
+              return [await check<ApiClient>(req, res)];
+            }
+
+            return scoped ? await req.container!.runScoped(out) : await out();
+          });
+          expect(got, [true], reason: 'a Future: $isFuture, scoped: $scoped');
+        }
+      }
+    });
+  });
+
   group('an expired token cookie, in its grace period,', () {
     late Angel app;
     late AngelAuth<User> auth;

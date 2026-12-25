@@ -722,7 +722,10 @@ class AngelWebSocket {
   /// The socket of each request, of which [_watch] sets the expiry.
   final Expando<WebSocketContext> _sockets = Expando('sockets');
 
-  final Set<AngelAuth> _watched = Set.identity();
+  /// What listens to the sign-ins of each [AngelAuth], until the app shuts
+  /// down.
+  final Map<AngelAuth, StreamSubscription<RequestContext>> _watched =
+      Map.identity();
 
   /// Has [socket] closed on the expiry of the token it has then, also once a
   /// handler signs it in, or logs it out, at any time.
@@ -731,15 +734,15 @@ class AngelWebSocket {
     var container = socket.request.container;
     if (container == null || !container.has<AngelAuth>()) return;
     var auth = container.make<AngelAuth>();
-    if (!_watched.add(auth)) return;
+    if (_watched.containsKey(auth)) return;
     // In no scope of a container, as that of a guard, whose sign-in is of its
     // action only: the token read is that of the socket itself.
-    Zone.root.run(() {
-      auth.onSessionChange.listen((req) {
+    _watched[auth] = Zone.root.run(
+      () => auth.onSessionChange.listen((req) {
         var socket = _sockets[req];
         if (socket != null) _closeOnExpiry(socket);
-      });
-    });
+      }),
+    );
   }
 
   /// Whether the JWT that [socket] is signed in with has expired.
@@ -980,6 +983,11 @@ class AngelWebSocket {
     // may broadcast; in one hook, as the hooks run all at once.
     app.shutdownHooks.add((_) async {
       await closeClients();
+      // Of an AngelAuth that another app may use after this one.
+      for (var watching in _watched.values) {
+        unawaited(watching.cancel());
+      }
+      _watched.clear();
       _synchronizationClosed = true;
       await synchronizationChannel?.sink.close();
     });

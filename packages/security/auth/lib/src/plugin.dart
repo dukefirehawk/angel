@@ -27,12 +27,14 @@ class AngelAuth<User> {
   final StreamController<User> _onLogin = StreamController<User>.broadcast(),
       _onLogout = StreamController<User>.broadcast();
 
-  // Sync, so that a connection has the expiry of its new token at once.
+  // Sync, so that a connection has the expiry of its new token at once. Never
+  // closed, as an app that this configures after others shut down has
+  // connections to close too.
   final StreamController<RequestContext> _onSessionChange =
       StreamController<RequestContext>.broadcast(sync: true);
 
-  /// The apps that this instance configured, which have not shut down: the
-  /// streams close once the last one does.
+  /// The apps that this instance configured, which have not shut down:
+  /// [onLogin] and [onLogout] close once the last one does.
   int _apps = 0;
 
   /// The streams of which a dropped event was warned about, once each.
@@ -151,8 +153,10 @@ class AngelAuth<User> {
   ///
   /// For code that keeps a request open, as `angel3_websocket` does, which
   /// closes a socket once its [currentToken] expires. A change that a listener
-  /// makes itself is told once all have been told of the one before. It closes
-  /// as [onLogin] does.
+  /// makes itself is told once all have been told of the one before.
+  ///
+  /// It does not close, as [onLogin] does: cancel a subscription of an app that
+  /// shuts down.
   Stream<RequestContext> get onSessionChange => _onSessionChange.stream;
 
   /// The [Hmac] being used to encode JWT's.
@@ -286,7 +290,6 @@ class AngelAuth<User> {
       if (--_apps > 0) return;
       await _onLogin.close();
       await _onLogout.close();
-      await _onSessionChange.close();
     });
   }
 
@@ -310,23 +313,28 @@ class AngelAuth<User> {
   }
 
   /// The user registered for [req] as [type], if any: of a request that was
-  /// logged out, only one registered since.
+  /// logged out, only one registered since, if [type] is [User]. One of another
+  /// type, which the app finds itself, is not logged out.
   @internal
   (Object,)? registeredUser(RequestContext req, Type type) {
-    var state = _state(req);
-    if (state != null &&
-        state.session == null &&
-        !_isRegisteredSince(req, type)) {
+    // An untyped AngelAuth cannot tell which types are of its users.
+    var isOwn = User == dynamic || type == User;
+    if (isOwn && isLoggedOut(req) && !_isRegisteredSince(req, type)) {
       return null;
     }
     return registeredFor(req, type);
   }
 
-  /// Whether a singleton of [type] was registered for [req], which was logged
-  /// out, since then: in the container that the logout was in, or in a scope
-  /// of it, but not in one outside that, as of a logout of a scope.
-  bool _isRegisteredSince(RequestContext req, Type type) =>
-      req.container!.hasSingletonUpTo(_State<User>, type);
+  /// Whether a [type] was registered for [req], which was logged out, since
+  /// then: in the container that the logout was in, or in a scope of it, but
+  /// not in one outside that, as of a logout of a scope.
+  ///
+  /// A factory counts too, as [logout] replaces those there were with its own,
+  /// which are a `401`. But not of an untyped [AngelAuth], whose [logout]
+  /// does not know the types that handlers registered users as.
+  bool _isRegisteredSince(RequestContext req, Type type) => User == dynamic
+      ? req.container!.hasSingletonUpTo(_State<User>, type)
+      : req.container!.hasUpTo(_State<User>, type);
 
   /// Set in the zone of the `Future<User>` of a request, to the request, as it
   /// may read the user of the JWT itself.
@@ -340,7 +348,7 @@ class AngelAuth<User> {
   /// Finds the user of a `Future<User>` that a handler registered for [req],
   /// as by an API key, which goes before its JWT, and makes it that of the
   /// request, as the checks and hooks do. Returns whether there is one: none of
-  /// `null`, or of a `401`, or of a request that was logged out. Any other
+  /// `null`, or of a `401`, or one registered before a [logout]. Any other
   /// error, as of a database that is down, is thrown.
   ///
   /// A request that has a user already, as of a login, also one made meanwhile,
@@ -350,8 +358,9 @@ class AngelAuth<User> {
   /// does before it upgrades a request.
   Future<bool> findUser(RequestContext req) async {
     if (isSignedIn(req)) return true;
+    var before = _state(req);
     if (User == dynamic ||
-        isLoggedOut(req) ||
+        (isLoggedOut(req) && !_isRegisteredSince(req, Future<User>)) ||
         identical(Zone.current[_findingKey], req) ||
         !isRegisteredFor(req, Future<User>)) {
       return false;
@@ -377,7 +386,9 @@ class AngelAuth<User> {
           session != null && session.isOfJwt && identical(session.owner, known);
       if (!isOfJwt) return true;
     }
-    if (user == null || isLoggedOut(req)) return false;
+    if (user == null) return false;
+    // Logged out meanwhile: it is of before that.
+    if (isLoggedOut(req) && !identical(_state(req), before)) return false;
     req.container!.replaceSingleton<User>(user, overridable: true);
     return true;
   }
@@ -414,9 +425,21 @@ class AngelAuth<User> {
   /// logged out, only one registered since, as [registeredUser].
   AuthToken? _registeredToken(RequestContext req) {
     var container = req.container;
-    if (container == null || !container.has<AuthToken>()) return null;
+    if (container == null) return null;
     if (isLoggedOut(req) && !_isRegisteredSince(req, AuthToken)) return null;
-    return container.make<AuthToken>();
+    return _tokenIn(container);
+  }
+
+  /// The token in [container], if any: none of a factory that is a `401`, as
+  /// that of [logout].
+  AuthToken? _tokenIn(Container container) {
+    if (!container.has<AuthToken>()) return null;
+    try {
+      return container.make<AuthToken>();
+    } on AngelHttpException catch (e) {
+      if (e.statusCode != 401) rethrow;
+      return null;
+    }
   }
 
   /// The requests that [onSessionChange] is to be told of, while it is told
@@ -432,7 +455,7 @@ class AngelAuth<User> {
     try {
       while (_changed.isNotEmpty) {
         var next = _changed.removeFirst();
-        if (!_onSessionChange.isClosed) _onSessionChange.add(next);
+        _onSessionChange.add(next);
       }
     } finally {
       _isTelling = false;
@@ -450,9 +473,11 @@ class AngelAuth<User> {
   /// after a [logout]. They are trusted: verify a JWT first, as by
   /// [AuthToken.validate].
   ///
-  /// Handlers may register a [User] or an [AuthToken] of their own in place of
-  /// these. Such a user is kept if [token] is of the same one, as a renewed
-  /// JWT is, but its roles are those of [user].
+  /// Handlers may register a [User] of their own in place of [user]. It is kept
+  /// if [token] is of the same one, as a renewed JWT is, but its roles are
+  /// those of [user]. An [AuthToken] that they register is what handlers
+  /// inject, but the roles and the expiry are those of [token]: to change them,
+  /// call this again.
   ///
   /// It sets no cookie, and does not tell [onLogin]: for code that signs a
   /// connection in itself, as `angel3_websocket` does. To log a user in over
@@ -563,9 +588,7 @@ class AngelAuth<User> {
       ),
     );
     // A handler may have registered the token of its user, too.
-    if (known == null ||
-        !container.has<AuthToken>() ||
-        container.make<AuthToken>().userId != token.userId) {
+    if (known == null || _tokenIn(container)?.userId != token.userId) {
       container.replaceSingleton<AuthToken>(token);
     }
     // One that reads the JWT itself goes before the user of the JWT.
@@ -674,10 +697,10 @@ class AngelAuth<User> {
     // Of a callback that logged the user out, no more.
     if (!identical(_state(req)?.session, login)) return;
     var container = req.container!;
-    if (!container.has<AuthToken>()) {
+    var token = _tokenIn(container);
+    if (token == null) {
       container.registerSingleton<AuthToken>(login.token);
-    } else if (container.make<AuthToken>() case var token
-        when token.userId == login.token.userId) {
+    } else if (token.userId == login.token.userId) {
       // Of one that the callback registered.
       login.token = token;
     }
@@ -1189,9 +1212,7 @@ class AngelAuth<User> {
           AuthToken? current;
           if (hasExisting) {
             current = _state(req)?.session?.token;
-            if (current?.userId != userId && reqContainer!.has<AuthToken>()) {
-              current = reqContainer.make<AuthToken>();
-            }
+            if (current?.userId != userId) current = _tokenIn(reqContainer!);
             if (current?.userId != userId) current = null;
           }
 
@@ -1384,8 +1405,10 @@ class AngelAuth<User> {
   /// expired, so the browser drops it, and [onLogout] is told of the user,
   /// if the request has one, as of its JWT.
   ///
-  /// The request has no user after it, and its JWT does not count: checks are
-  /// a 401, until a login of it, which checks the credentials it sent.
+  /// The request has no [User] and no [AuthToken] after it, and its JWT does
+  /// not count: checks are a 401, until a login of it, which checks the
+  /// credentials it sent, or a handler registers another [User] for it. A user
+  /// of another type, which the app finds itself, as of an API key, stays.
   ///
   /// Without a `successRedirect`, the request goes on to the handlers after
   /// it, which answer it. A `Future<User>`, or a factory of a [User], that a
@@ -1414,6 +1437,11 @@ class AngelAuth<User> {
             ),
           if (isRegisteredFor(req, Future<User>))
             container.replaceFactory<Future<User>>(_futureUserOf),
+          // One of a scope around this, or of a factory.
+          if (isRegisteredFor(req, AuthToken))
+            container.replaceFactory<AuthToken>(
+              (_) => throw AngelHttpException.notAuthenticated(),
+            ),
         ];
         _pendingLogin(req)?.undos.addAll(undos);
       }

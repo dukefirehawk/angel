@@ -3,8 +3,8 @@ import 'dart:async';
 import 'package:angel3_framework/angel3_framework.dart';
 import 'package:logging/logging.dart';
 
-import '../auth_token.dart';
 import '../authorities.dart';
+import '../plugin.dart';
 import '../non_empty.dart';
 import 'challenge.dart';
 import 'preflight.dart';
@@ -104,8 +104,8 @@ RequestHandler _authorize(
     if (await test(req, authorities)) return true;
 
     var container = req.container;
-    var userId = container != null && container.has<AuthToken>()
-        ? container.make<AuthToken>().userId
+    var userId = container != null && container.has<AngelAuth>()
+        ? container.make<AngelAuth>().currentToken(req)?.userId
         : null;
     _log.fine(
       'Forbidden: the user $userId lacks $required for '

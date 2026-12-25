@@ -187,6 +187,26 @@ void main() {
     expect(grandchild.hasSingletonUpTo<bool>(int), isFalse);
   });
 
+  test('hasUpTo counts factories too, and runs none', () {
+    var child = container.createChild(), grandchild = child.createChild();
+    container.registerFactory<String>((_) => fail('It ran.'));
+    expect(grandchild.hasUpTo<String>(int), isTrue);
+    child.registerSingleton<int>(1);
+    expect(grandchild.hasUpTo<String>(int), isFalse);
+    expect(container.hasUpTo<String>(int), isTrue);
+    child.registerFactory<String>((_) => fail('It ran.'));
+    expect(grandchild.hasUpTo<String>(int), isTrue);
+    expect(grandchild.hasUpTo(int, String), isTrue);
+    child.runScoped(() {
+      child.registerSingleton<int>(2);
+      expect(child.hasUpTo<String>(int), isFalse);
+      child.registerLazySingleton<String>((_) => fail('It ran.'));
+      expect(child.hasUpTo<String>(int), isTrue);
+      child.registerSingleton<bool>(true);
+      expect(child.hasUpTo<bool>(int), isTrue);
+    });
+  });
+
   group('hasBelow', () {
     late Container child;
     setUp(() => child = container.createChild());

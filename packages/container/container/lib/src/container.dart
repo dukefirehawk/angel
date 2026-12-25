@@ -445,6 +445,26 @@ class Container {
     return false;
   }
 
+  /// Whether a singleton or a factory of the given type is registered in this
+  /// container, or in a parent of it, as [hasSingletonUpTo] looks for a
+  /// singleton: up to and with the nearest that has a singleton of the type
+  /// [end], or any parent if none has. It runs no factory.
+  bool hasUpTo<T>(Type end, [Type? type]) {
+    var t2 = type ?? T;
+    for (
+      Container? search = _current;
+      search != null;
+      search = search._parent
+    ) {
+      if (search._singletons.containsKey(t2) ||
+          search._factories.containsKey(t2)) {
+        return true;
+      }
+      if (search._singletons.containsKey(end)) return false;
+    }
+    return false;
+  }
+
   /// Whether this container itself has a singleton of the given type that
   /// [registerSingleton] may replace, of an `overridable` [replaceSingleton].
   bool isOverridable<T>([Type? type]) =>

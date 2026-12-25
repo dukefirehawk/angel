@@ -1,6 +1,15 @@
 import 'package:collection/collection.dart';
 import 'package:quiver/core.dart';
 
+import 'exception.dart';
+
+/// What tells a `Container` of the types that it constructs.
+///
+/// One of your own throws a [ReflectionException] for a type that it cannot
+/// describe or instantiate: a `Container` then leaves an optional dependency of
+/// that type out. An [UnsupportedError] or an [ArgumentError] of
+/// [ReflectedType.newInstance] is taken for one that the constructor threw, and
+/// fails `Container.make`.
 abstract class Reflector {
   const Reflector();
 
@@ -56,6 +65,9 @@ abstract class ReflectedType {
       ) &&
       other.reflectedType == reflectedType;
 
+  /// An instance, of the constructor [constructorName]. Throws a
+  /// [ReflectionException] if the type cannot be instantiated; what the
+  /// constructor throws, it throws too.
   ReflectedInstance newInstance(
     String constructorName,
     List positionalArguments, [
