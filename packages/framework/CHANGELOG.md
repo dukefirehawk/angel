@@ -1,5 +1,11 @@
 # Change Log
 
+## 10.6.0
+
+### Breaking changes in 10.6.0
+
+* **Breaking:** A `multipart/form-data` body with a part that has no `name` is a `400`, as RFC 7578 requires. A file without one was in `req.uploadedFiles` with a `name` of `null`, and a field without one was ignored. A client that sends such parts must name them; an empty name, `name=""`, is still accepted
+
 ## 10.5.1
 
 ### Fixes in 10.5.1

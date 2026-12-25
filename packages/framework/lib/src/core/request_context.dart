@@ -491,13 +491,21 @@ abstract class RequestContext<RawRequest> {
               message: 'Invalid multipart body: ${e.message}',
             );
           }
-          // As RFC 7578, section 4.2, requires of every part. Its case does
-          // not matter (RFC 2183, section 2).
+          // RFC 7578, section 4.2, requires form-data, whose case does not
+          // matter (RFC 2183, section 2), and a name of every part.
           if (part.contentDisposition.value.toLowerCase() != 'form-data') {
             throw AngelHttpException.badRequest(
               message:
                   'Invalid multipart body: the Content-Disposition of a part '
                   'is not form-data.',
+            );
+          }
+          var name = part.contentDisposition.parameters['name'];
+          if (name == null) {
+            throw AngelHttpException.badRequest(
+              message:
+                  'Invalid multipart body: the Content-Disposition of a part '
+                  'has no name.',
             );
           }
           if (part.isBinary) {
@@ -507,17 +515,12 @@ abstract class RequestContext<RawRequest> {
                 contentType: isFile ? mime.headers['content-type'] : null,
               ),
             );
-          } else if (part.isText &&
-              part.contentDisposition.parameters.containsKey('name')) {
-            // If there is no name, then don't parse it.
-            var key = part.contentDisposition.parameters['name'];
-            if (key != null) {
-              var value = part.join();
-              // Handled now, so a failure is not reported as uncaught when
-              // an earlier one ends parsing first; awaiting it still throws.
-              value.ignore();
-              values.add((key, value));
-            }
+          } else if (part.isText) {
+            var value = part.join();
+            // Handled now, so a failure is not reported as uncaught when
+            // an earlier one ends parsing first; awaiting it still throws.
+            value.ignore();
+            values.add((name, value));
           }
         }
       } on MimeMultipartException catch (e) {

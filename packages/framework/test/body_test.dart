@@ -418,20 +418,59 @@ void main() {
     expect(await req.uploadedFiles!.single.readAsBytes(), utf8.encode('data'));
   });
 
-  test('a form-data part of no name is not a 400', () async {
+  // RFC 7578, section 4.2: each part has a name.
+  for (var (name, headers) in [
+    ('a field', 'Content-Disposition: form-data'),
+    ('a file', 'Content-Disposition: form-data; filename="a.bin"'),
+    (
+      'a binary part of no filename',
+      'Content-Disposition: form-data\r\n'
+          'Content-Type: application/octet-stream',
+    ),
+    ('a part whose name has no value', 'Content-Disposition: form-data; name'),
+  ]) {
+    for (var isLater in [false, true]) {
+      test('a multipart body with a nameless part is a 400: $name'
+          '${isLater ? ', also after a valid part' : ''}', () async {
+        var valid =
+            '--XYZ\r\n'
+            'Content-Disposition: form-data; name="a"\r\n\r\n'
+            'value\r\n';
+        var req = await rawRequest(
+          'multipart/form-data; boundary=XYZ',
+          '${isLater ? valid : ''}--XYZ\r\n$headers\r\n\r\ndata\r\n--XYZ--\r\n',
+        );
+        await expectLater(
+          req.parseBody(),
+          throwsA(
+            isA<AngelHttpException>()
+                .having((e) => e.statusCode, 'status', 400)
+                .having(
+                  (e) => e.message,
+                  'message',
+                  startsWith('Invalid multipart body: '),
+                ),
+          ),
+        );
+      });
+    }
+  }
+
+  // As a browser sends for FormData.append('', ...): there is a name.
+  test('a multipart part of an empty name is not a 400', () async {
     var req = await rawRequest(
       'multipart/form-data; boundary=XYZ',
       '--XYZ\r\n'
-          'Content-Disposition: form-data\r\n\r\n'
-          'ignored\r\n'
+          'Content-Disposition: form-data; name=""\r\n\r\n'
+          'value\r\n'
           '--XYZ\r\n'
-          'Content-Disposition: form-data; filename="a.bin"\r\n\r\n'
+          'Content-Disposition: form-data; name=""; filename="a.bin"\r\n\r\n'
           'data\r\n'
           '--XYZ--\r\n',
     );
     await req.parseBody();
-    expect(req.bodyAsMap, isEmpty);
-    expect(req.uploadedFiles!.single.filename, 'a.bin');
+    expect(req.bodyAsMap, {'': 'value'});
+    expect(req.uploadedFiles!.single.name, '');
   });
 }
 

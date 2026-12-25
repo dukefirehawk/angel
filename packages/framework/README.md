@@ -511,6 +511,10 @@ Angel3 is a collection of packages: pick the ones a project needs. Each is descr
 | [angel3_test](https://pub.dev/packages/angel3_test) | Testing utilities: a client that sends mock requests, and matchers |
 | [angel3_mock_request](https://pub.dev/packages/angel3_mock_request) | Mock `dart:io` requests and responses, for tests without a server |
 
+## Upgrading to 10.6.0
+
+Every part of a `multipart/form-data` body needs a `name`: a body with a part that has none is a `400`. Name the parts in any client that leaves it out, such as a script that uploads a single file. Browser forms always send one.
+
 ## Upgrading to 10.5.0
 
 10.5.0 has breaking changes. Those that may need changes in an app:

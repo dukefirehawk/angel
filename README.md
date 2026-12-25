@@ -138,11 +138,12 @@ Releases of single packages, listed in full in each package's `CHANGELOG.md`:
 
 ### Coming in the next release
 
-These changes are in this repository, but not on pub.dev yet. `angel3_auth` 10.4.0 and `angel3_container` 10.3.0 have breaking changes: read the change logs of [auth](packages/security/auth/CHANGELOG.md) and of the [container](packages/container/container/CHANGELOG.md) before upgrading.
+These changes are in this repository, but not on pub.dev yet. `angel3_auth` 10.4.0, `angel3_container` 10.3.0 and `angel3_framework` 10.6.0 have breaking changes: read the change logs of [auth](packages/security/auth/CHANGELOG.md), of the [container](packages/container/container/CHANGELOG.md) and of the [framework](packages/framework/CHANGELOG.md) before upgrading.
 
 * `angel3_auth` 10.4.0: `OPTIONS` requests no longer pass the login and role checks, except that CORS preflights are answered, and `logout` leaves the request without a user
 * `angel3_container` 10.3.0: the singletons and factories of a container can be replaced
 * `angel3_framework` 10.5.1: a multipart body with a part that is not `form-data` is a 400
+* `angel3_framework` 10.6.0: a multipart body with a part that has no `name` is a 400
 * `angel3_websocket` 10.2.1: a socket is closed when the JWT it is signed in with now expires, and can sign in again after a logout
 
 ### What is in the pipeline?
