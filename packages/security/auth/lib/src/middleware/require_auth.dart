@@ -7,7 +7,7 @@ import '../request_user.dart';
 import 'challenge.dart';
 import 'preflight.dart';
 
-/// Forces Basic authentication over the requested resource, with the given [realm] name, if no JWT is present.
+/// Forces Basic authentication over the requested resource, with the given [realm] name, if no JWT is present, or only that of a `token` cookie that has expired.
 ///
 /// [realm] defaults to `'angel3_auth'`.
 ///
@@ -21,10 +21,16 @@ RequestHandler forceBasicAuth<User>({String? realm}) {
     try {
       if (await _hasUser<User>(req)) return true;
     } on AngelHttpException catch (e) {
+      if (e.statusCode != 401) rethrow;
       // A JWT that is not valid, as one that has expired: asked for again,
-      // not for a password.
-      if (e.statusCode == 401) challenge(res);
-      rethrow;
+      // not for a password. But a browser, which sends an expired cookie by
+      // itself, asks its user for a password, as without the cookie.
+      var container = req.container!;
+      if (!container.has<AngelAuth>() ||
+          !container.make<AngelAuth>().hasExpiredCookie(req)) {
+        challenge(res);
+        rethrow;
+      }
     }
 
     res.headers['www-authenticate'] = 'Basic realm="${realm ?? 'angel3_auth'}"';

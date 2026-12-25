@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Cookie;
 
 import 'package:angel3_auth/angel3_auth.dart';
 import 'package:angel3_framework/angel3_framework.dart';
@@ -161,6 +162,547 @@ void main() {
       expect(got.body, '{"id":"alice"}');
     });
   }
+
+  group('findUser, of a request that has a user,', () {
+    late Angel app;
+    late AngelAuth<User> auth;
+
+    setUp(() async {
+      app = Angel();
+      auth = AngelAuth<User>(
+        jwtKey: 'key',
+        serializer: (user) => user.id,
+        deserializer: (id) => users[id]!,
+        authoritiesOf: (user, token) => Authorities(roles: user.roles),
+        enforceIp: false,
+      );
+      await app.configure(auth.configureServer);
+    });
+
+    Future<String> whoami(RequestContext req) async =>
+        '${auth.currentUser(req)?.id} ${auth.currentToken(req)?.userId} '
+        '${(await req.authorities).roles.join()}';
+
+    /// What [handler] gives, of a request with alice as its `Future<User>`.
+    Future<Object?> run(
+      Future<Object?> Function(
+        RequestContext req,
+        ResponseContext res,
+        Completer<User> alice,
+      )
+      handler,
+    ) async {
+      app.get('/', (RequestContext req, ResponseContext res) {
+        var alice = Completer<User>();
+        req.container!.registerSingleton<Future<User>>(alice.future);
+        return handler(req, res, alice);
+      });
+      var got = await send(app, 'GET', '/');
+      expect(got.status, 200, reason: got.body);
+      return json.decode(got.body);
+    }
+
+    test('of a login, keeps it', () async {
+      var got = await run((req, res, alice) async {
+        alice.complete(users['alice']);
+        await auth.login(AuthToken(userId: 'bob'), req, res);
+        return '${await auth.findUser(req)} ${await whoami(req)}';
+      });
+      expect(got, 'true bob bob editor');
+    });
+
+    test('of a login made meanwhile, keeps it', () async {
+      var got = await run((req, res, alice) async {
+        var finding = auth.findUser(req);
+        await auth.login(AuthToken(userId: 'bob'), req, res);
+        alice.complete(users['alice']);
+        return '${await finding} ${await whoami(req)}';
+      });
+      expect(got, 'true bob bob editor');
+    });
+
+    test('that a handler registered, keeps it', () async {
+      var got = await run((req, res, alice) async {
+        alice.complete(users['alice']);
+        req.container!.registerSingleton<User>(users['bob']!);
+        return '${await auth.findUser(req)} ${auth.currentUser(req)?.id}';
+      });
+      expect(got, 'true bob');
+    });
+
+    test('that was logged out meanwhile, finds none', () async {
+      var got = await run((req, res, alice) async {
+        var finding = auth.findUser(req);
+        // Which waits for alice, to tell onLogout.
+        var logout = auth.logout()(req, res);
+        alice.complete(users['alice']);
+        await logout;
+        await finding;
+        return '${await auth.findUser(req)} ${auth.currentUser(req)?.id}';
+      });
+      expect(got, 'false null');
+    });
+
+    test('finds it if there is none yet, once', () async {
+      var got = await run((req, res, alice) async {
+        alice.complete(users['alice']);
+        return '${await auth.findUser(req)} ${await auth.findUser(req)} '
+            '${auth.currentUser(req)?.id}';
+      });
+      expect(got, 'true true alice');
+    });
+  });
+
+  group('the token cookie, with a grace period,', () {
+    const grace = Duration(days: 7), short = 900000;
+    late Angel app;
+
+    Future<AngelAuth<User>> configure({
+      num? jwtLifeSpan,
+      Duration reviveGracePeriod = grace,
+    }) async {
+      app = Angel();
+      var auth = AngelAuth<User>(
+        jwtKey: 'key',
+        serializer: (user) => user.id,
+        deserializer: (id) => users[id]!,
+        jwtLifeSpan: jwtLifeSpan,
+        reviveGracePeriod: reviveGracePeriod,
+        enforceIp: false,
+      );
+      auth.strategies['local'] = LocalAuthStrategy(
+        (username, password) => password == 'right' ? users[username] : null,
+      );
+      await app.configure(auth.configureServer);
+      app
+        ..post('/login', auth.authenticate('local'))
+        ..post(
+          '/short',
+          auth.authenticate(
+            'local',
+            AngelAuthOptions(
+              tokenCallback: (req, res, token, user) {
+                token.lifeSpan = short;
+              },
+            ),
+          ),
+        )
+        ..get(
+          '/user',
+          (RequestContext req, res) => req.container!.make<User>(),
+          middleware: [requireAuthentication<User>()],
+        );
+      return auth;
+    }
+
+    void lasts(Got got, Duration time) {
+      var cookie = got.cookies.singleWhere((c) => c.name == 'token');
+      expect(cookie.maxAge, closeTo(time.inSeconds, 5));
+      expect(
+        cookie.expires!.difference(DateTime.now()).inSeconds,
+        closeTo(time.inSeconds, 5),
+      );
+    }
+
+    test('outlives its JWT by it, once logged in and once renewed', () async {
+      var life = const Duration(milliseconds: short);
+      await configure();
+      var got = await send(app, 'POST', '/short', body: login('bob'));
+      lasts(got, life + grace);
+      var jwt = got.cookies.single.value;
+      got = await send(app, 'POST', '/auth/token', cookie: jwt);
+      lasts(got, life + grace);
+    });
+
+    test('of a JWT of the default lifespan too', () async {
+      await configure(jwtLifeSpan: short);
+      var got = await send(app, 'POST', '/login', body: login('bob'));
+      lasts(got, const Duration(milliseconds: short) + grace);
+    });
+
+    test('lasts as long as its JWT without one', () async {
+      await configure(reviveGracePeriod: Duration.zero);
+      var got = await send(app, 'POST', '/short', body: login('bob'));
+      lasts(got, const Duration(milliseconds: short));
+    });
+
+    test('of a JWT that expired signs no one in, but is renewed', () async {
+      var auth = await configure();
+      var jwt = AuthToken(
+        userId: 'bob',
+        lifeSpan: short,
+        issuedAt: DateTime.now().subtract(const Duration(hours: 1)),
+      ).serialize(auth.hmac);
+      expect((await send(app, 'GET', '/user', cookie: jwt)).status, 401);
+      var got = await send(
+        app,
+        'POST',
+        '/login',
+        cookie: jwt,
+        body: login('alice', 'wrong'),
+      );
+      expect(got.status, 401);
+      got = await send(
+        app,
+        'POST',
+        '/login',
+        cookie: jwt,
+        body: login('alice'),
+      );
+      expect(AuthToken.parse(got.cookies.single.value).userId, 'alice');
+      got = await send(app, 'POST', '/auth/token', cookie: jwt);
+      expect(got.status, 200);
+      got = await send(app, 'GET', '/user', cookie: got.cookies.single.value);
+      expect(got.body, '{"id":"bob"}');
+    });
+  });
+
+  group('an expired token cookie, in its grace period,', () {
+    late Angel app;
+    late AngelAuth<User> auth;
+
+    String jwtOf(String id, {Duration age = Duration.zero}) => AuthToken(
+      userId: id,
+      lifeSpan: const Duration(hours: 1).inMilliseconds,
+      issuedAt: DateTime.now().subtract(age),
+    ).serialize(auth.hmac);
+
+    String expired(String id) => jwtOf(id, age: const Duration(hours: 2));
+
+    setUp(() async {
+      app = Angel();
+      auth = AngelAuth<User>(
+        jwtKey: 'key',
+        serializer: (user) => user.id,
+        deserializer: (id) => users[id]!,
+        reviveGracePeriod: const Duration(days: 7),
+        allowTokenInQuery: true,
+        enforceIp: false,
+      );
+      await app.configure(auth.configureServer);
+      app
+        ..get(
+          '/user',
+          (RequestContext req, res) => req.container!.make<User>(),
+          middleware: [requireAuthentication<User>()],
+        )
+        ..get('/basic', (req, res) => 'ok', middleware: [forceBasicAuth()])
+        ..get(
+          '/typed',
+          (req, res) => 'ok',
+          middleware: [forceBasicAuth<User>()],
+        );
+    });
+
+    test('gives way to a JWT of the query, as a valid one does not', () async {
+      Future<Got> get(String cookie, String query) =>
+          send(app, 'GET', '/user?token=$query', cookie: cookie);
+      var got = await get(expired('bob'), jwtOf('alice'));
+      expect(got.body, '{"id":"alice"}');
+      got = await get(jwtOf('bob'), jwtOf('alice'));
+      expect(got.body, '{"id":"bob"}');
+      expect((await get(expired('bob'), '')).status, 401);
+      expect((await get(expired('bob'), expired('alice'))).status, 401);
+      // Of a wrong signature: refused, whatever else is sent.
+      expect((await get('nope', jwtOf('alice'))).status, 401);
+    });
+
+    test('gives way to a JWT of the body, to be renewed', () async {
+      Future<String> renewed(String cookie, Object? body) async {
+        var got = await send(
+          app,
+          'POST',
+          '/auth/token',
+          cookie: cookie,
+          body: body,
+        );
+        expect(got.status, 200, reason: got.body);
+        return AuthToken.parse(got.cookies.single.value).userId;
+      }
+
+      expect(await renewed(expired('bob'), {'token': jwtOf('alice')}), 'alice');
+      expect(await renewed(jwtOf('bob'), {'token': jwtOf('alice')}), 'bob');
+      for (var body in [
+        null,
+        <String, Object?>{},
+        {'token': ''},
+        ['a list'],
+      ]) {
+        expect(await renewed(expired('bob'), body), 'bob', reason: '$body');
+      }
+    });
+
+    test('is asked for a password by forceBasicAuth', () async {
+      Future<String?> challenge(
+        String path, {
+        String? cookie,
+        Map<String, String> headers = const {},
+      }) async {
+        var got = await send(
+          app,
+          'GET',
+          path,
+          cookie: cookie,
+          headers: headers,
+        );
+        expect(got.status, 401);
+        return got.headers.value('www-authenticate');
+      }
+
+      for (var path in ['/typed', '/basic']) {
+        expect(await challenge(path), startsWith('Basic'));
+      }
+      expect(
+        await challenge('/typed', cookie: expired('bob')),
+        startsWith('Basic'),
+      );
+      // Of clients that send a JWT, which they can renew.
+      expect(
+        await challenge(
+          '/typed',
+          headers: {'authorization': 'Bearer ${expired('bob')}'},
+        ),
+        'Bearer',
+      );
+      expect(await challenge('/typed?token=${expired('bob')}'), 'Bearer');
+      var got = await send(app, 'GET', '/typed', cookie: jwtOf('bob'));
+      expect(got.status, 200);
+    });
+  });
+
+  group('a login replaces the Future of a user of a middleware', () {
+    late AngelAuth<User> auth;
+
+    /// The users that a handler gets after [login], of a request of alice's
+    /// key, or of none.
+    Future<List<Object?>> after(
+      Future<void> Function(RequestContext req, ResponseContext res) login, {
+      required bool hasKey,
+      required String kind,
+    }) async {
+      var app = Angel();
+      auth = AngelAuth<User>(
+        jwtKey: 'key',
+        serializer: (user) => user.id,
+        deserializer: (id) => users[id]!,
+        enforceIp: false,
+      );
+      auth.strategies['local'] = LocalAuthStrategy(
+        (username, password) => users[username],
+      );
+      await app.configure(auth.configureServer);
+      Future<User> find() async => hasKey
+          ? users['alice']!
+          : throw AngelHttpException.notAuthenticated();
+      Future<Object?> user(RequestContext req) async {
+        try {
+          return (await req.container!.make<Future<User>>()).id;
+        } on AngelHttpException catch (e) {
+          return e.statusCode;
+        }
+      }
+
+      app.post('/', (RequestContext req, ResponseContext res) async {
+        switch (kind) {
+          case 'singleton':
+            req.container!.registerSingleton<Future<User>>(find()..ignore());
+          case 'lazy singleton':
+            req.container!.registerLazySingleton<Future<User>>((_) => find());
+          default:
+            req.container!.registerFactory<Future<User>>((_) => find());
+        }
+        await login(req, res);
+        return [await user(req), auth.currentUser(req)?.id];
+      });
+      var got = await send(
+        app,
+        'POST',
+        '/',
+        body: {'username': 'bob', 'password': 'right'},
+      );
+      expect(got.status, 200, reason: got.body);
+      return json.decode(got.body) as List<Object?>;
+    }
+
+    Future<void> authenticate(
+      RequestContext req,
+      ResponseContext res, [
+      Future<void> Function(RequestContext req, ResponseContext res)? callback,
+    ]) async {
+      await auth.authenticate(
+        'local',
+        AngelAuthOptions(
+          tokenCallback: callback == null
+              ? null
+              : (req, res, token, user) => callback(req, res),
+          canRespondWithJson: false,
+        ),
+      )(req, res);
+    }
+
+    for (var kind in ['singleton', 'lazy singleton', 'factory']) {
+      for (var hasKey in [false, true]) {
+        var of = 'a $kind ${hasKey ? 'of alice' : 'that is a 401'}';
+        test('of $of', () async {
+          for (var login
+              in <Future<void> Function(RequestContext, ResponseContext)>[
+                (req, res) async => auth.loginById('bob', req, res),
+                (req, res) => auth.login(AuthToken(userId: 'bob'), req, res),
+                (req, res) => authenticate(req, res),
+                (req, res) => authenticate(req, res, (req, res) async {}),
+                (req, res) async =>
+                    auth.signIn(req, AuthToken(userId: 'bob'), users['bob']!),
+              ]) {
+            var got = await after(login, hasKey: hasKey, kind: kind);
+            expect(got, ['bob', 'bob']);
+          }
+        });
+
+        test('of $of, unless it is refused', () async {
+          for (var callback
+              in <Future<void> Function(RequestContext, ResponseContext)>[
+                (req, res) async {},
+                (req, res) async => auth.loginById('bob', req, res),
+                (req, res) => authenticate(req, res, (req, res) async {}),
+                (req, res) async {
+                  await auth.logout()(req, res);
+                  await auth.loginById('bob', req, res);
+                },
+              ]) {
+            var got = await after(
+              (req, res) => expectLater(
+                () => authenticate(req, res, (req, res) async {
+                  await callback(req, res);
+                  throw AngelHttpException.forbidden();
+                }),
+                throwsA(isA<AngelHttpException>()),
+              ),
+              hasKey: hasKey,
+              kind: kind,
+            );
+            expect(got, [hasKey ? 'alice' : 401, null]);
+          }
+        });
+      }
+    }
+
+    test('but gives the user of a later logout and login', () async {
+      var got = await after(
+        (req, res) async {
+          await auth.loginById('bob', req, res);
+          await auth.logout()(req, res);
+        },
+        hasKey: true,
+        kind: 'factory',
+      );
+      expect(got, [401, null]);
+      got = await after(
+        (req, res) async {
+          await auth.loginById('bob', req, res);
+          await auth.logout()(req, res);
+          await auth.loginById('alice', req, res);
+        },
+        hasKey: false,
+        kind: 'factory',
+      );
+      expect(got, ['alice', 'alice']);
+    });
+  });
+
+  group('a token cookie of the app,', () {
+    late AngelAuth<User> auth;
+
+    /// The `token` cookies of a response to which the app added one of its
+    /// own, `app`, before a login with [callback], whose error it caught.
+    Future<List<String>> cookies(
+      Future<void> Function(RequestContext req, ResponseContext res) callback,
+    ) async {
+      var app = Angel();
+      auth = AngelAuth<User>(
+        jwtKey: 'key',
+        serializer: (user) => user.id,
+        deserializer: (id) => users[id]!,
+        enforceIp: false,
+      );
+      auth.strategies['local'] = LocalAuthStrategy(
+        (username, password) => users[username],
+      );
+      await app.configure(auth.configureServer);
+      app.post('/', (RequestContext req, ResponseContext res) async {
+        res.cookies.add(Cookie('token', 'app'));
+        try {
+          await auth.authenticate(
+            'local',
+            AngelAuthOptions(
+              tokenCallback: (req, res, token, user) => callback(req, res),
+              canRespondWithJson: false,
+            ),
+          )(req, res);
+        } on AngelHttpException catch (e) {
+          expect(e.statusCode, 403);
+        }
+        return 'ok';
+      });
+      var got = await send(app, 'POST', '/', body: login('bob'));
+      expect(got.status, 200, reason: got.body);
+      return [
+        for (var cookie in got.cookies)
+          if (cookie.name == 'token') cookie.value,
+      ];
+    }
+
+    test('is back once a login that logged out is refused', () async {
+      for (var times in [1, 2]) {
+        var got = await cookies((req, res) async {
+          for (var i = 0; i < times; i++) {
+            await auth.logout()(req, res);
+          }
+          throw AngelHttpException.forbidden();
+        });
+        expect(got, ['app'], reason: '$times logouts');
+      }
+    });
+
+    test('is back if the logout was of a login in the callback', () async {
+      var got = await cookies((req, res) async {
+        await auth.logout()(req, res);
+        await auth.authenticate(
+          'local',
+          AngelAuthOptions(
+            tokenCallback: (req, res, token, user) async {
+              res.cookies
+                ..removeWhere((cookie) => cookie.name == 'token')
+                ..add(Cookie('token', 'inner'));
+              await auth.logout()(req, res);
+              await auth.loginById('alice', req, res);
+            },
+            canRespondWithJson: false,
+          ),
+        )(req, res);
+        throw AngelHttpException.forbidden();
+      });
+      expect(got, ['inner']);
+    });
+
+    test('gives way to one that the app set after the logout', () async {
+      var got = await cookies((req, res) async {
+        await auth.logout()(req, res);
+        res.cookies
+          ..removeWhere((cookie) => cookie.name == 'token')
+          ..add(Cookie('token', 'newer'));
+        throw AngelHttpException.forbidden();
+      });
+      expect(got, ['newer']);
+    });
+
+    test('is gone after a logout that is not refused', () async {
+      var got = await cookies((req, res) async {
+        await auth.logout()(req, res);
+        await auth.loginById('alice', req, res);
+      });
+      expect(AuthToken.parse(got.single).userId, 'alice');
+    });
+  });
 
   group('a user registered as null', () {
     late Angel app;

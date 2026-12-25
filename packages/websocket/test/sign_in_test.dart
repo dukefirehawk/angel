@@ -49,14 +49,19 @@ void signIns<U>(String kind) => group('$kind:', () {
 
   var isDown = false;
 
+  /// The user that the deserializer gives each time, as from a cache.
+  Member? cached;
+
   setUp(() async {
     isDown = false;
+    cached = null;
     app = Angel();
     auth = AngelAuth<U>(
       jwtKey: 'key',
       serializer: (user) => (user as User).id,
-      deserializer: (id) =>
-          isDown ? throw AngelHttpException.unavailable() : Member(id) as U,
+      deserializer: (id) => isDown
+          ? throw AngelHttpException.unavailable()
+          : (cached?.id == id ? cached : Member(id)) as U,
       authoritiesOf: (user, token) => Authorities(roles: {(user as User).id}),
       enforceIp: false,
     );
@@ -195,6 +200,57 @@ void signIns<U>(String kind) => group('$kind:', () {
       expect(container.make<Member>().id, id);
       expect(container.make<AuthToken>().userId, id);
       if (U == User) expect(container.make<User>().id, id);
+    });
+  }
+
+  for (var isCached in [false, true]) {
+    test(
+      'a socket signed in before its upgrade renews its JWT once it signed '
+      'in after a logout, ${isCached ? 'as the same object' : 'anew'}',
+      () async {
+        if (isCached) cached = Member('a');
+        await start([
+          (req, res) async {
+            await auth.loginById('a', req, res);
+            return true;
+          },
+        ]);
+        var (socket, signIn) = await connect();
+        expect(await whois(socket), 'a');
+        // Of the user before the upgrade, which it keeps.
+        expect(await signIn('a'), 409);
+        await auth.logout()(socket.request, socket.response);
+        expect(await signIn('a'), 'authenticated');
+        expect(await signIn('a'), 'authenticated');
+        expect(await signIn('b'), 409);
+        expect(await whois(socket), 'a');
+      },
+    );
+  }
+
+  for (var kind in ['singleton', 'factory']) {
+    test('a socket with a $kind of a token, logged out, signs in as '
+        'another', () async {
+      await start([
+        (req, res) {
+          var user = Member('a') as U, container = req.container!;
+          if (U == dynamic) {
+            container.registerSingleton<Member>(user as Member);
+          } else {
+            container.registerSingleton<U>(user);
+          }
+          kind == 'factory'
+              ? container.registerFactory<AuthToken>((_) => tokenOf('a'))
+              : container.registerSingleton<AuthToken>(tokenOf('a'));
+          return true;
+        },
+      ]);
+      var (socket, signIn) = await connect();
+      expect(await signIn('b'), 409);
+      await auth.logout()(socket.request, socket.response);
+      expect(await signIn('b'), 'authenticated');
+      expect(await whois(socket), 'b');
+      expect(await signIn('a'), 409);
     });
   }
 
@@ -413,6 +469,62 @@ void signIns<U>(String kind) => group('$kind:', () {
         }
       });
     }
+
+    test('has no roles of the cookie of any origin', () async {
+      for (var future in [true, false]) {
+        app = Angel();
+        await http.close();
+        http = AngelHttp(app, useZone: false);
+        sockets = AngelWebSocket(app);
+        await startWith('a', future: future);
+        for (var id in ['a', 'b']) {
+          var (socket, signIn) = await connect({
+            'cookie': 'token=${jwtOf(id)}',
+          });
+          await expectLater(
+            socket.request.authorities.timeout(const Duration(seconds: 2)),
+            throwsA(
+              isA<AngelHttpException>().having((e) => e.statusCode, '', 401),
+            ),
+          );
+          expect(userOf(socket), 'a');
+          expect(await signIn('b'), 409);
+        }
+      }
+    });
+
+    test('has those of a JWT of the query beside that cookie', () async {
+      auth = AngelAuth<U>(
+        jwtKey: 'key',
+        serializer: (user) => (user as User).id,
+        deserializer: (id) => Member(id) as U,
+        authoritiesOf: (user, token) => Authorities.fromClaims(token.payload),
+        allowTokenInQuery: true,
+        enforceIp: false,
+      );
+      await startWith('a');
+      String jwt(String id, String role) => AuthToken(
+        userId: id,
+        payload: {
+          'roles': [role],
+        },
+      ).serialize(auth.hmac);
+      var base = url;
+      for (var (id, role) in [('a', 'query'), ('b', null)]) {
+        url = base.replace(queryParameters: {'token': jwt(id, 'query')});
+        var (socket, _) = await connect({
+          'cookie': 'token=${jwt('a', 'cookie')}',
+        });
+        Object? got;
+        try {
+          got = (await socket.request.authorities).roles.single;
+        } on AngelHttpException catch (e) {
+          expect(e.statusCode, 401);
+        }
+        expect(got, role);
+        expect(userOf(socket), 'a');
+      }
+    });
 
     test('may be none', () async {
       await startWith(null);

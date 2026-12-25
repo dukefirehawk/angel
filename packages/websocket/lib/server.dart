@@ -478,6 +478,9 @@ class AngelWebSocket {
         }
 
         _register(socket.request, auth, token, user);
+        // The user is of this sign-in now, even if it is the same object, as
+        // of a cache, so that the socket can renew its JWT.
+        socket._userBefore = null;
         _closeOnExpiry(socket);
         socket._onAuthenticated.add(null);
         socket._sendEncoded(authenticated);
@@ -621,8 +624,9 @@ class AngelWebSocket {
     var isKnown = auth.currentUser(req) != null;
     if (isKnown || await auth.findUser(req)) {
       // Not of a user that a handler gave a token, as with signIn.
-      return untrusted || (isKnown && auth.currentToken(req) != null)
-          ? null
+      if (isKnown && auth.currentToken(req) != null) return null;
+      return untrusted
+          ? await _queryTokenOfUser(req, auth)
           : await _tokenOfUser(req, auth);
     }
     if (!allowAuth) return null;
@@ -662,12 +666,40 @@ class AngelWebSocket {
     return null;
   }
 
+  /// As [_tokenOfUser], of a request whose cookie does not count: with the JWT
+  /// of its query, if allowed.
+  Future<AuthToken?> _queryTokenOfUser(
+    RequestContext req,
+    AngelAuth auth,
+  ) async {
+    if (!allowAuth || !auth.allowTokenInQuery) return null;
+    var jwt = req.queryParameters['token'] as String?;
+    if (jwt == null || jwt.isEmpty || auth.currentToken(req) != null) {
+      return null;
+    }
+    try {
+      var (token, _) = await _verify(auth, jwt, req.ip);
+      var user = auth.currentUser(req);
+      if (user == null || await auth.serializeUser(user) != token.userId) {
+        return null;
+      }
+      req.container!.registerSingleton<AuthToken>(token);
+      return token;
+    } on AngelHttpException catch (e) {
+      _log.fine('The JWT of a WebSocket upgrade request was refused', e);
+    } catch (e, st) {
+      _log.warning('Failed to sign a WebSocket in with its JWT', e, st);
+    }
+    return null;
+  }
+
   /// The ID of the user that [socket] is signed in as already, if any: of
   /// its [AuthToken], or else of its user, as [AngelAuth.serializeUser]
   /// gives it, also of a `Future<User>` that a handler registered for it.
   Future<String?> _userIdOf(WebSocketContext socket, AngelAuth auth) async {
-    var container = socket.request.container!;
-    if (container.has<AuthToken>()) return container.make<AuthToken>().userId;
+    // Not one from before a logout, as of a factory of a handler.
+    var token = auth.currentToken(socket.request);
+    if (token != null) return token.userId;
     // Not a user in the container of the app, which is of no socket.
     var user = auth.currentUser(socket.request);
     if (user == null && await auth.findUser(socket.request)) {

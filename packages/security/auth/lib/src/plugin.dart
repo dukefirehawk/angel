@@ -86,6 +86,9 @@ class AngelAuth<User> {
   /// How long after a JWT has expired it may still be revived at
   /// [reviveTokenEndpoint]; default: none, so only a JWT that is still
   /// valid is exchanged for a new one.
+  ///
+  /// The `token` cookie lasts that much longer than its JWT, so that a browser
+  /// can still send it there. Elsewhere, an expired JWT signs no one in.
   final Duration reviveGracePeriod;
 
   /// The longest lifespan of a JWT that is issued in place of another, as at
@@ -340,9 +343,13 @@ class AngelAuth<User> {
   /// `null`, or of a `401`, or of a request that was logged out. Any other
   /// error, as of a database that is down, is thrown.
   ///
+  /// A request that has a user already, as of a login, also one made meanwhile,
+  /// keeps it.
+  ///
   /// For code that reads [currentUser] before any check, as `angel3_websocket`
   /// does before it upgrades a request.
   Future<bool> findUser(RequestContext req) async {
+    if (isSignedIn(req)) return true;
     if (User == dynamic ||
         isLoggedOut(req) ||
         identical(Zone.current[_findingKey], req) ||
@@ -362,6 +369,14 @@ class AngelAuth<User> {
       if (e.statusCode != 401) rethrow;
     }
     if (user == null && finding != null) _foundNone[finding] = true;
+    // Meanwhile, as by a login, whose token would be of another user; but not
+    // of the JWT, which the `Future<User>` may have read itself.
+    if (_userOfRequest(req) case (var known,)) {
+      var session = _state(req)?.session;
+      var isOfJwt =
+          session != null && session.isOfJwt && identical(session.owner, known);
+      if (!isOfJwt) return true;
+    }
     if (user == null || isLoggedOut(req)) return false;
     req.container!.replaceSingleton<User>(user, overridable: true);
     return true;
@@ -466,7 +481,19 @@ class AngelAuth<User> {
       ..replaceSingleton<_State<User>>(
         _State(_Session(owner, user, token), login: state?.login),
       );
+    _replaceFutureUser(req);
     _sessionChanged(req);
+  }
+
+  /// Has a `Future<User>` that a handler registered for [req], as by an API
+  /// key, give the user of a login, which it would hide from the handlers that
+  /// inject a [User], until that login is refused, if it is.
+  void _replaceFutureUser(RequestContext req) {
+    if (!isRegisteredFor(req, Future<User>)) return;
+    // One that it made already is put back by the undo of [_begin].
+    req.container!.unregisterSingleton<Future<User>>();
+    var undo = req.container!.replaceFactory<Future<User>>(_futureUserOf);
+    _pendingLogin(req)?.undos.add(undo);
   }
 
   Container _containerOf(RequestContext req) {
@@ -496,8 +523,14 @@ class AngelAuth<User> {
 
   /// Makes [user] and [token] those of the request, both or neither: a
   /// request that has a user keeps it, and gets [token] only if it has none of
-  /// its own, and [token] is of the same user.
-  Future<void> _signIn(RequestContext req, AuthToken token, User user) async {
+  /// its own, and [token] is of the same user. [isOfJwt] if they are of the
+  /// JWT that the request came with, and not of a login.
+  Future<void> _signIn(
+    RequestContext req,
+    AuthToken token,
+    User user, {
+    bool isOfJwt = false,
+  }) async {
     var container = _containerOf(req);
     var owner = user;
     var known = _userOfRequest(req);
@@ -514,6 +547,7 @@ class AngelAuth<User> {
       }
       var session = _state(req)?.session;
       if (session != null && identical(session.owner, owner)) {
+        if (!isOfJwt) _replaceFutureUser(req);
         // The token of a `tokenCallback` that logs its user in with its own.
         if (!session.isPending) return;
         session.token = session.issued = token;
@@ -523,7 +557,10 @@ class AngelAuth<User> {
       }
     }
     container.replaceSingleton<_State<User>>(
-      _State(_Session(owner, user, token), login: _state(req)?.login),
+      _State(
+        _Session(owner, user, token, isOfJwt: isOfJwt && known == null),
+        login: _state(req)?.login,
+      ),
     );
     // A handler may have registered the token of its user, too.
     if (known == null ||
@@ -531,6 +568,8 @@ class AngelAuth<User> {
         container.make<AuthToken>().userId != token.userId) {
       container.replaceSingleton<AuthToken>(token);
     }
+    // One that reads the JWT itself goes before the user of the JWT.
+    if (!isOfJwt) _replaceFutureUser(req);
     _sessionChanged(req);
   }
 
@@ -579,6 +618,7 @@ class AngelAuth<User> {
     if (container.has<AuthToken>()) {
       container.replaceSingleton<AuthToken>(token);
     }
+    _replaceFutureUser(req);
 
     return () {
       for (var undo in login.undos.reversed) {
@@ -850,7 +890,7 @@ class AngelAuth<User> {
       var user = await _userOf(token.userId, ofRequest: true);
       // The JWT came with the request: one of an `Authorization` header is
       // not put in a cookie, and one of a cookie is already there.
-      await _signIn(req, token, user);
+      await _signIn(req, token, user, isOfJwt: true);
       return _AuthResult(user, token);
     }
 
@@ -859,15 +899,16 @@ class AngelAuth<User> {
 
   /// Makes the JWT of [req] not count: a later resolution of its user, as by
   /// the checks and hooks of this instance, finds none, and is a `401`, as
-  /// of a request without a JWT. Of a request that has a user already, as
-  /// of a login, it changes nothing.
+  /// of a request without a JWT. Of a request that is signed in already, as
+  /// by a login, it changes nothing. One whose user a handler registered keeps
+  /// that user, without the roles of the JWT.
   ///
   /// For a request whose JWT should not be trusted, such as the `token`
   /// cookie of a WebSocket's upgrade request, which a browser sends to a
   /// socket that another site opens too.
   void ignoreRequestJwt(RequestContext req) {
     var container = req.container;
-    if (container == null || _userOfRequest(req) != null) return;
+    if (container == null || _state(req)?.session != null) return;
     var none = Future<_AuthResult<User>>.error(
       AngelHttpException.notAuthenticated(),
     )..ignore();
@@ -883,6 +924,9 @@ class AngelAuth<User> {
   /// [allowCookie], or of the `token` query parameter, if
   /// [allowTokenInQuery].
   ///
+  /// A cookie whose JWT has expired, which a browser keeps for the
+  /// [reviveGracePeriod], gives way to the query parameter.
+  ///
   /// With an `Authorization` header of another scheme, as Basic, it is
   /// `null`, even if the request has the cookie or the query parameter.
   String? getJwt(RequestContext req) {
@@ -892,12 +936,9 @@ class AngelAuth<User> {
       return _rgxBearer.firstMatch(authHeader)?.group(1)?.trim();
     }
 
-    if (allowCookie) {
-      for (var cookie in req.cookies) {
-        if (cookie.name == 'token' && cookie.value.isNotEmpty) {
-          return cookie.value;
-        }
-      }
+    var ofCookie = _cookieJwt(req);
+    if (ofCookie != null && !(allowTokenInQuery && _isExpired(ofCookie))) {
+      return ofCookie;
     }
 
     if (allowTokenInQuery) {
@@ -906,12 +947,45 @@ class AngelAuth<User> {
       if (token != null && token.isNotEmpty) return token;
     }
 
+    return ofCookie;
+  }
+
+  String? _cookieJwt(RequestContext req) {
+    if (!allowCookie) return null;
+    for (var cookie in req.cookies) {
+      if (cookie.name == 'token' && cookie.value.isNotEmpty) {
+        return cookie.value;
+      }
+    }
     return null;
   }
 
-  /// Sets the `token` cookie to [jwt], that of [token], until it expires, in
-  /// place of one that this instance set before, as by [logout]. One that the
-  /// app set itself, as in a `tokenCallback`, is kept, unless [force].
+  /// Whether [jwt] is one of this instance that has expired: not one that is
+  /// malformed, or of a wrong signature.
+  bool _isExpired(String jwt) {
+    try {
+      return AuthToken.validate(jwt, _hs256).isExpired();
+    } on AngelHttpException {
+      return false;
+    } on FormatException {
+      return false;
+    }
+  }
+
+  /// Whether the JWT of [req], as [getJwt] reads it, is that of a `token`
+  /// cookie, and has expired: a browser keeps sending it for the
+  /// [reviveGracePeriod], though it signs no one in.
+  @internal
+  bool hasExpiredCookie(RequestContext req) {
+    if (req.headers?.value('Authorization') != null) return false;
+    var ofCookie = _cookieJwt(req);
+    return ofCookie != null && _isExpired(ofCookie) && getJwt(req) == ofCookie;
+  }
+
+  /// Sets the `token` cookie to [jwt], that of [token], until it can no longer
+  /// be revived, [reviveGracePeriod] after it expires, in place of one that
+  /// this instance set before, as by [logout]. One that the app set itself, as
+  /// in a `tokenCallback`, is kept, unless [force].
   void _setTokenCookie(
     ResponseContext res,
     AuthToken token,
@@ -924,7 +998,7 @@ class AngelAuth<User> {
     if (res.cookies.any((c) => c.name == 'token')) return;
 
     var cookie = Cookie('token', jwt);
-    var expiry = token.expiresAt;
+    var expiry = token.expiresAt?.add(reviveGracePeriod);
     if (expiry == null && _jwtLifeSpan > 0) {
       // Not the default lifespan of protectCookie, but the longest that
       // browsers keep a cookie.
@@ -1005,6 +1079,18 @@ class AngelAuth<User> {
         jwt = req.bodyAsMap['token']?.toString();
       } on FormatException {
         throw AngelHttpException.badRequest(message: 'Malformed body');
+      }
+    } else if (hasExpiredCookie(req)) {
+      // Gives way to one that the client sent itself, if any: a body that
+      // cannot be read has none.
+      try {
+        await req.parseBody();
+        var ofBody = req.bodyAsMap['token']?.toString();
+        if (ofBody != null && ofBody.isNotEmpty) jwt = ofBody;
+      } on FormatException catch (e) {
+        _log.fine('The body of a renewal could not be read', e);
+      } on AngelHttpException catch (e) {
+        _log.fine('The body of a renewal could not be read', e);
       }
     }
 
@@ -1334,6 +1420,15 @@ class AngelAuth<User> {
       _sessionChanged(req);
 
       if (allowCookie == true) {
+        bool isOfApp(Cookie cookie) =>
+            cookie.name == 'token' && _ownCookies[cookie] != true;
+        var ofApp = res.cookies.where(isOfApp).toList();
+        if (ofApp.isNotEmpty) {
+          _pendingLogin(req)?.undos.add(() {
+            // Unless the app has set another since.
+            if (!res.cookies.any(isOfApp)) res.cookies.addAll(ofApp);
+          });
+        }
         res.cookies.removeWhere((cookie) => cookie.name == 'token');
         _addOwnCookie(
           res,
@@ -1388,6 +1483,11 @@ class _Session<User> {
   /// only registered for the request.
   AuthToken issued;
 
+  /// Whether it is only of the JWT that the request came with, and not of a
+  /// login or a user that a handler registered: a `Future<User>` that reads
+  /// the JWT itself goes before it.
+  final bool isOfJwt;
+
   /// Whether a `tokenCallback` may refuse it yet.
   bool isPending;
 
@@ -1397,14 +1497,16 @@ class _Session<User> {
   /// The logins and logouts of the `tokenCallback`, told of once accepted.
   final List<(StreamController<User>, User)> events = [];
 
-  /// What puts back the factories that a [AngelAuth.logout] of the
-  /// `tokenCallback` replaced, if it is refused.
+  /// What puts back the factories that the login, or a [AngelAuth.logout] of
+  /// its `tokenCallback`, replaced, and the `token` cookies of the app that it
+  /// removed, if it is refused.
   final List<void Function()> undos = [];
 
   _Session(
     this.owner,
     this.user,
     this.token, {
+    this.isOfJwt = false,
     this.isPending = false,
     this.outer,
   }) : issued = token;

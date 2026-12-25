@@ -61,7 +61,8 @@ class WebSocketContext {
   Future<void>? _connecting;
 
   /// The user that a handler signed the upgrade request in as, if any, before
-  /// [AngelWebSocket.handleRequest]: the socket cannot sign in in its place.
+  /// [AngelWebSocket.handleRequest]: the socket cannot sign in in its place,
+  /// until it was logged out. `null` once the socket has signed in.
   Object? _userBefore;
 
   /// Closes the socket once the JWT it is signed in with expires.
