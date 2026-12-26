@@ -123,6 +123,65 @@ void main() {
         expect(rs.body, 'done');
       });
 
+      for (var isSlow in [false, true]) {
+        Future<void> finalized() =>
+            Future.delayed(Duration(milliseconds: isSlow ? 30 : 0));
+
+        group('with ${isSlow ? 'slow' : 'fast'} finalizers', () {
+          test('reopens a response whose close waits for them', () async {
+            var rs = await run((res) {
+              res
+                ..write('secret')
+                ..close()
+                ..discardUnsent(reopen: true);
+              throw AngelHttpException.forbidden();
+            }, finalized: finalized);
+            expect(rs.statusCode, 403);
+            expect((json.decode(rs.body) as Map)['status_code'], 403);
+          });
+
+          test('keeps what it is told to when it reopens one', () async {
+            var rs = await run((res) async {
+              res
+                ..write('kept ')
+                ..write('secret');
+              var closing = res.close();
+              res
+                ..discardUnsent(keep: 5, reopen: true)
+                ..statusCode = 201;
+              await closing;
+              res.write('text');
+              await res.close();
+            }, finalized: finalized);
+            expect((rs.statusCode, rs.body), (201, 'kept text'));
+          });
+
+          test('drops a stream that waits for them', () async {
+            var isCanceled = Completer<void>();
+            var source = StreamController<List<int>>(
+              onCancel: isCanceled.complete,
+            )..add(utf8.encode('secret'));
+            var rs = await run((res) {
+              unawaited(res.addStream(source.stream));
+              res.discardUnsent(reopen: true);
+              throw AngelHttpException.forbidden();
+            }, finalized: finalized);
+            expect(rs.statusCode, 403);
+            expect(rs.body, isNot(contains('secret')));
+            await isCanceled.future.timeout(const Duration(seconds: 5));
+          });
+        });
+      }
+
+      test('in a finalizer leaves the response to be closed', () async {
+        app.responseFinalizers.add((req, res) async {
+          await Future<void>.delayed(Duration.zero);
+          res.discardUnsent();
+        });
+        var rs = await run((res) => res.write('secret'));
+        expect((rs.statusCode, rs.body), (200, ''));
+      });
+
       test('takes only a keep that is not negative', () async {
         late Object? error;
         await run((res) async {

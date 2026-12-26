@@ -973,7 +973,7 @@ class AngelAuth<User> {
     return () {
       res
         ..statusCode = status
-        ..discardUnsent(keep: queued);
+        ..discardUnsent(keep: queued, reopen: true);
       if (buffered != null) res.buffer!.add(buffered);
       res.headers
         ..clear()

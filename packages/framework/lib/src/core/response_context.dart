@@ -313,7 +313,11 @@ abstract class ResponseContext<RawResponse>
   /// Drops what was written to the body, but not sent yet, as after a failure,
   /// but for the first [keep] bytes: an [unsentLength] from before. It leaves
   /// the status, headers and cookies, and a response that was closed.
-  void discardUnsent({int keep = 0}) {
+  ///
+  /// With [reopen], a [close] that still waits for the finalizers is not carried
+  /// out, so that another answer can be given, as an error: close it again
+  /// then. A finalizer that only drops the body leaves it `false`.
+  void discardUnsent({int keep = 0, bool reopen = false}) {
     RangeError.checkNotNegative(keep, 'keep');
     var written = buffer;
     if (!isOpen || written == null || written.length <= keep) return;

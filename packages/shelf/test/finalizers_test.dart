@@ -189,6 +189,31 @@ void main() {
     expect((rs.statusCode, runs), (404, 0));
   });
 
+  for (var delay in [null, slow]) {
+    test('that are running let a response be reopened'
+        '${delay == null ? '' : ', also if slow'}', () async {
+      addFinalizer(delay);
+      app.get('/', (req, res) {
+        res
+          ..write('secret')
+          ..close()
+          ..discardUnsent(reopen: true);
+        throw AngelHttpException.forbidden();
+      });
+      var (rs, body) = await get();
+      expect(rs.statusCode, 403);
+      expect((json.decode(body) as Map)['status_code'], 403);
+    });
+  }
+
+  test('may drop the body', () async {
+    app
+      ..responseFinalizers.add((req, res) => res.discardUnsent())
+      ..get('/', (req, res) => res.write('secret'));
+    var (rs, body) = await get();
+    expect((rs.statusCode, body), (200, ''));
+  });
+
   test('that are running let a stream be dropped', () async {
     var isCanceled = Completer<void>();
     var source = StreamController<List<int>>(onCancel: isCanceled.complete)

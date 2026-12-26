@@ -8,7 +8,7 @@
 
 ### New in 10.6.0
 
-* **Discarding a body:** `ResponseContext.discardUnsent` drops what a handler wrote but the client has not been sent yet: in the buffer, or waiting for the `responseFinalizers`. `unsentLength` tells how much that is. `angel3_auth` 10.4.0 needs them, to keep the JWT of a refused login out of the response. With `angel3_shelf`, they need its version 10.1.2
+* **Discarding a body:** `ResponseContext.discardUnsent` drops what a handler wrote but the client has not been sent yet: in the buffer, or waiting for the `responseFinalizers`. `unsentLength` tells how much that is. With `reopen`, it also cancels a `close` that waits for the finalizers, to give another answer. `angel3_auth` 10.4.0 needs them, to keep the JWT of a refused login out of the response. With `angel3_shelf`, they need its version 10.1.2
 
 ### Fixes in 10.6.0
 

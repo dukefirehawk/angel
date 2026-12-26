@@ -456,6 +456,44 @@ void main() {
       });
     }
 
+    for (var isWaiting in [true, false]) {
+      test('that fails, fails for the client'
+          '${isWaiting ? ' and its handler' : ', also if its handler does not '
+                    'wait for it'}', () async {
+        var errors = <Object>[];
+        var isLogged = Completer<void>();
+        app.logger.onRecord
+            .where((record) => record.message.contains('broken'))
+            .listen((_) => isLogged.isCompleted ? null : isLogged.complete());
+        app.get('/', (req, res) async {
+          Stream<List<int>> source() async* {
+            yield bytes('part');
+            throw StateError('broken');
+          }
+
+          var added = res.addStream(source());
+          if (!isWaiting) {
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+            return;
+          }
+          try {
+            await added;
+          } catch (e) {
+            errors.add(e);
+            rethrow;
+          }
+        });
+        await expectLater(
+          () async => await read(await open('/')),
+          throwsA(isA<HttpException>()),
+        );
+        if (isWaiting) {
+          await isLogged.future.timeout(const Duration(seconds: 5));
+          expect(errors.single, isA<StateError>());
+        }
+      });
+    }
+
     test('that was not sent yet is not, if its handler fails', () async {
       app.get('/', (req, res) {
         unawaited(res.addStream(Stream.value(bytes('secret'))));

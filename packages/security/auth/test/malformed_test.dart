@@ -418,6 +418,37 @@ void main() {
       });
     }
 
+    for (var isSlow in [false, true]) {
+      test('is refused after a close that waits for a '
+          '${isSlow ? 'slow' : 'fast'} finalizer', () async {
+        app.responseFinalizers.add(
+          (req, res) =>
+              isSlow ? Future.delayed(const Duration(milliseconds: 30)) : null,
+        );
+        app.post(
+          '/closed',
+          auth.authenticate(
+            'local',
+            AngelAuthOptions(
+              // Not async, so that it throws before the finalizer is done.
+              callback: (req, res, jwt) {
+                res
+                  ..write(jwt)
+                  ..close();
+                refuse();
+              },
+            ),
+          ),
+        );
+        var got = await send('POST', '/closed', body: right);
+        expect(got.status, 403);
+        expect((json.decode(got.body) as Map)['status_code'], 403);
+        expect(got.cookies, isEmpty);
+        await pumpEventQueue();
+        expect(told, isEmpty);
+      });
+    }
+
     test('keeps what waited for a finalizer before it', () async {
       var done = Completer<void>();
       app.responseFinalizers.add((req, res) => done.future);

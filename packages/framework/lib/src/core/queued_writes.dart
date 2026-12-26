@@ -18,3 +18,9 @@ extension QueuedWrites on List<List<int>> {
     return keep;
   }
 }
+
+/// A stream that was to be sent, but whose response was dropped.
+extension DroppedStream on Stream<List<int>> {
+  /// Ends it, without reading it.
+  void drop() => listen(null, onError: (_) {}).cancel().ignore();
+}

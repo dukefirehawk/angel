@@ -203,6 +203,14 @@ class Http2ResponseContext extends ResponseContext<ServerTransportStream> {
   /// Writes made while response finalizers run, sent once headers go out.
   final List<List<int>> _queued = [];
   Future<void>? _finalizing;
+
+  /// Whether the headers go out once the finalizers are done: not if what
+  /// waited for that was dropped by [discardUnsent], to give another answer.
+  bool _isWanted = false;
+
+  /// How often [discardUnsent] was called, and how often to reopen this: what
+  /// waits for the finalizers stops if it was meanwhile.
+  int _discards = 0, _reopens = 0;
   Object? _finalizerError;
   StackTrace? _finalizerStackTrace;
 
@@ -213,6 +221,7 @@ class Http2ResponseContext extends ResponseContext<ServerTransportStream> {
   /// see `HttpResponseContext`. On a finalizer failure nothing is sent.
   Future<void> _commit() {
     if (_streamInitialized) return Future.value();
+    _isWanted = true;
     var running = _finalizing;
     if (running != null) return running;
     if (!_needsFinalizers) {
@@ -224,6 +233,7 @@ class Http2ResponseContext extends ResponseContext<ServerTransportStream> {
     return _finalizing = runFinalizers().then(
       (_) {
         _finalizing = null;
+        if (!_isWanted) return;
         _openStream();
         _flushQueued();
       },
@@ -268,9 +278,14 @@ class Http2ResponseContext extends ResponseContext<ServerTransportStream> {
   int get unsentLength => _queued.byteLength + super.unsentLength;
 
   @override
-  void discardUnsent({int keep = 0}) {
+  void discardUnsent({int keep = 0, bool reopen = false}) {
     if (!isOpen) return;
     super.discardUnsent(keep: _queued.discardAfter(keep));
+    _discards++;
+    if (reopen) {
+      _reopens++;
+      _isWanted = false;
+    }
   }
 
   void _flushQueued() {
@@ -285,7 +300,11 @@ class Http2ResponseContext extends ResponseContext<ServerTransportStream> {
     if (!isOpen && isBuffered) throw ResponseContext.closed();
     // A buffered response is sent as a whole by the driver, so do not send
     // headers now; add() appends to the buffer.
-    if (!isBuffered) await _commitOrThrow();
+    if (!isBuffered) {
+      var discards = _discards;
+      await _commitOrThrow();
+      if (discards != _discards) return stream.drop();
+    }
     await stream.forEach(add);
   }
 
@@ -308,6 +327,8 @@ class Http2ResponseContext extends ResponseContext<ServerTransportStream> {
         });
       } else {
         _openStream();
+        // Kept by a discardUnsent since.
+        _flushQueued();
         _write(data);
       }
     } else {
@@ -320,7 +341,9 @@ class Http2ResponseContext extends ResponseContext<ServerTransportStream> {
     if (!_isDetached && !_isClosed && !isBuffered) {
       // Finalizer failures propagate, leaving the response open for the
       // error handler.
+      var reopens = _reopens;
       await _commitOrThrow();
+      if (reopens != _reopens) return;
       _openStream();
       _flushQueued();
       // Flushes the compression trailer, if any.

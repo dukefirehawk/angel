@@ -46,6 +46,9 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   /// finalizers.
   int _discards = 0;
 
+  /// How often it was to reopen this, for a [close] that waits for them.
+  int _reopens = 0;
+
   bool _isOpen = true;
   bool _isDetached = false;
   final bool _wasClosedByHandler = false;
@@ -118,10 +121,14 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   /// Drops what was written, but for the first [keep] bytes, and any stream
   /// that was added: shelf gets the body once the handlers are done.
   @override
-  void discardUnsent({int keep = 0}) {
+  void discardUnsent({int keep = 0, bool reopen = false}) {
     RangeError.checkNotNegative(keep, 'keep');
     if (!isOpen || _isHandedOver || _ctrl.isClosed) return;
     _discards++;
+    if (reopen) {
+      _reopens++;
+      _isAnswered = false;
+    }
     if (_isStreaming) {
       _cancelBody();
       _ctrl = StreamController();
@@ -261,7 +268,10 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
       _isAnswered = true;
       // A handler may not wait for this: the driver, which closes it too, gets
       // a failure anyway.
-      return _finalize().then((_) => _close())..ignore();
+      var reopens = _reopens;
+      return _finalize().then((_) {
+        if (reopens == _reopens) return _close();
+      })..ignore();
     }
     return _close();
   }
@@ -277,7 +287,8 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
 
   /// Adds [stream] to the body. The response is handed to shelf, which reads
   /// it, so its status, headers and cookies can no longer be changed once the
-  /// returned future is awaited.
+  /// returned future is awaited. That fails if [stream] does, which also fails
+  /// the connection of the client.
   @override
   Future addStream(Stream<List<int>> stream) {
     if (!isOpen && isBuffered) throw ResponseContext.closed();
@@ -307,7 +318,19 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
     // An invalid header fails the handler, while an error can be answered.
     if (!_isHandedOver) validateHeaders();
     _startStreaming();
-    var added = _ctrl.addStream(stream);
+    (Object, StackTrace)? failure;
+    var failing = stream.handleError((Object error, StackTrace stackTrace) {
+      failure = (error, stackTrace);
+      // For shelf, too.
+      Error.throwWithStackTrace(error, stackTrace);
+    });
+    var added = _ctrl.addStream(failing, cancelOnError: true).then((_) {
+      if (failure case (var error, var stackTrace)?) {
+        Error.throwWithStackTrace(error, stackTrace);
+      }
+    });
+    // Of a handler that does not wait for it, the client sees the failure.
+    added.ignore();
     // Not at once: a handler that does not wait for it may fail yet.
     if (!_isHandedOver) {
       var ctrl = _ctrl;
