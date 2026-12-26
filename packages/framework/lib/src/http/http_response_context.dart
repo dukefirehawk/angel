@@ -6,6 +6,7 @@ import 'package:http_parser/http_parser.dart';
 
 import '../core/abort.dart';
 import '../core/core.dart';
+import '../core/queued_writes.dart';
 import 'http_request_context.dart';
 
 /// An implementation of [ResponseContext] that abstracts over an [HttpResponse].
@@ -208,6 +209,15 @@ class HttpResponseContext extends ResponseContext<HttpResponse> {
     } else {
       rawResponse.add(data);
     }
+  }
+
+  @override
+  int get unsentLength => _queued.byteLength + super.unsentLength;
+
+  @override
+  void discardUnsent({int keep = 0}) {
+    if (!isOpen) return;
+    super.discardUnsent(keep: _queued.discardAfter(keep));
   }
 
   void _flushQueued() {

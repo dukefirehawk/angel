@@ -305,6 +305,22 @@ abstract class ResponseContext<RawResponse>
   /// A set of UTF-8 encoded bytes that will be written to the response.
   BytesBuilder? get buffer;
 
+  /// How many bytes were written to the body, but not sent yet: those in the
+  /// [buffer], or, if unbuffered, those that wait for the
+  /// [Angel.responseFinalizers] to run.
+  int get unsentLength => buffer?.length ?? 0;
+
+  /// Drops what was written to the body, but not sent yet, as after a failure,
+  /// but for the first [keep] bytes: an [unsentLength] from before. It leaves
+  /// the status, headers and cookies, and a response that was closed.
+  void discardUnsent({int keep = 0}) {
+    RangeError.checkNotNegative(keep, 'keep');
+    var written = buffer;
+    if (!isOpen || written == null || written.length <= keep) return;
+    var bytes = written.takeBytes();
+    written.add(Uint8List.sublistView(bytes, 0, keep));
+  }
+
   /// The underlying [RawResponse] under this instance.
   RawResponse get rawResponse;
 

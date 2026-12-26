@@ -958,19 +958,33 @@ class AngelAuth<User> {
     if (identical(_state(req)?.session, login)) _sessionChanged(req);
   }
 
-  /// Takes the [jwt] of a refused login out of [res], which a `callback` may
-  /// have given it to: what it wrote to the buffer, which had [written] before,
-  /// and the headers and cookies that have the JWT.
-  void _takeBack(ResponseContext res, String jwt, List<int>? written) {
-    res.buffer
-      ?..clear()
-      ..add(written ?? const []);
-    var encoded = Uri.encodeComponent(jwt);
-    bool hasJwt(String value) => value.contains(jwt) || value.contains(encoded);
-    for (var name in [...res.headers.keys]) {
-      if (hasJwt(res.headers[name]!)) res.headers.remove(name);
-    }
-    res.cookies.removeWhere((cookie) => hasJwt(cookie.value));
+  /// Returns what puts [res] back as it is now, once a login is refused: its
+  /// `callback` may have given the JWT to the client, in any form, in its body,
+  /// a header or a cookie. The `token` cookies are those of the login.
+  void Function() _restoring(ResponseContext res) {
+    bool isOwn(Cookie cookie) => _ownCookies[cookie] == true;
+    var status = res.statusCode;
+    var headers = {...res.headers};
+    var cookies = [...res.cookies.where((cookie) => !isOwn(cookie))];
+    // The bytes, as the callback may have written others in their place.
+    var buffered = res.buffer?.toBytes();
+    var queued = res.unsentLength - (buffered?.length ?? 0);
+
+    return () {
+      res
+        ..statusCode = status
+        ..discardUnsent(keep: queued);
+      if (buffered != null) res.buffer!.add(buffered);
+      res.headers
+        ..clear()
+        ..addAll(headers);
+      // After the undo of the login, which put back its own.
+      var own = res.cookies.where(isOwn).toList();
+      res.cookies
+        ..clear()
+        ..addAll(cookies)
+        ..addAll(own);
+    };
   }
 
   /// Gives [req] the token of [login] once its `tokenCallback` is done, or
@@ -1624,8 +1638,8 @@ class AngelAuth<User> {
   /// container and the `token` cookie are as they were before: it has the user
   /// it had, if any, or the one of its JWT. A `callback` that throws once its
   /// answer is being sent, with the cookie, is too late: the login stands.
-  /// What it wrote to a buffered response before is dropped, as it may have the
-  /// JWT. [onLogin] is told once the `callback` is done.
+  /// Before that, what it did to the response is undone, as it may have given
+  /// the JWT away: its status, headers, cookies and body. [onLogin] is told once the `callback` is done.
   RequestHandler authenticate(Object type, [AngelAuthOptions<User>? opt]) {
     return (RequestContext req, ResponseContext res) async {
       var authOption = opt ?? AngelAuthOptions<User>();
@@ -1805,14 +1819,14 @@ class AngelAuth<User> {
 
           if (callback != null) {
             Object? result;
-            var written = res.buffer?.toBytes();
+            var restore = _restoring(res);
             try {
               result = await callback(req, res, jwt);
             } catch (_) {
               // The client gets the cookie of an answer that is on its way.
               if (res.isOpen && !res.headersSent) {
                 undo();
-                _takeBack(res, jwt, written);
+                restore();
               } else {
                 _accept(req, login);
               }

@@ -39,7 +39,7 @@
 * **`login` with a token without an IP address:** With `enforceIp`, the JWT gets the IP address of the request. The login succeeded, but every request after it was a `401`
 * **`protectCookie`:** A cookie with only an `expires` keeps it, where it got a `Max-Age` of the JWT's lifespan, which browsers go by
 * **Several `token` cookies:** A browser sends an old one too after a change of `cookieDomain` or `cookiePath`: one that can sign its user in now goes before one that cannot. Every request was a `401`, also after another login. Of several that can, the one issued last counts, where a user who had just signed in could still be the previous one
-* **Logins that `callback` refuses:** If the `callback` of `AngelAuthOptions` throws, the login is refused, as by a `tokenCallback`. The answer was the error, but with a cookie that worked, and `onLogin` was told. It is now told once the `callback` is done, so also after one that streams. The JWT is taken out of a buffered response, and of its headers and cookies. One that throws after it has begun to send its answer is too late: the login stands
+* **Logins that `callback` refuses:** If the `callback` of `AngelAuthOptions` throws, the login is refused, as by a `tokenCallback`. The answer was the error, but with a cookie that worked, and `onLogin` was told. It is now told once the `callback` is done, so also after one that streams. What it did to the response is undone too, as it may have given the JWT away: also headers such as `Retry-After`, which an error handler can set. One that throws after it has begun to send its answer is too late: the login stands
 * **Logins whose answer fails:** If `deserializer` throws while it loads the user of the JSON answer, the login is refused, without a cookie. The answer was that error, but with a cookie that worked, and `onLogin` was told
 * **Several `Authorization` headers:** They are a `400`, where they were a `500`
 * **Unreadable login forms:** With `LocalAuthStrategy`, malformed JSON is a `400`, and a body that is too large a `413`, where they were a `401`, as of a wrong password. An empty body still is, and `forceBasic` still asks for a password
@@ -56,7 +56,7 @@
 * **Payloads:** A JWT's payload may hold nested maps of any key type
 * **Local strategy:** `forceBasic` accepts Basic credentials without `allowBasic`
 * **`ExternalAuthOptions`:** Equal options have equal hash codes
-* **Dependencies:** Requires `angel3_container` 10.3.0
+* **Dependencies:** Requires `angel3_container` 10.3.0 and `angel3_framework` 10.6.0
 
 ## 10.3.0
 

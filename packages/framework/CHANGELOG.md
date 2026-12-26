@@ -6,6 +6,10 @@
 
 * **Breaking:** A `multipart/form-data` body with a part that has no `name` is a `400`, as RFC 7578 requires. A file without one was in `req.uploadedFiles` with a `name` of `null`, and a field without one was ignored. A client that sends such parts must name them; an empty name, `name=""`, is still accepted
 
+### New in 10.6.0
+
+* **Discarding a body:** `ResponseContext.discardUnsent` drops what a handler wrote but the client has not been sent yet: in the buffer, or waiting for the `responseFinalizers`. `unsentLength` tells how much that is. `angel3_auth` 10.4.0 needs them, to keep the JWT of a refused login out of the response. A `ShelfResponseContext` of `angel3_shelf` does not support them
+
 ### Fixes in 10.6.0
 
 * **Multipart bodies:** A `multipart/form-data` body with a part whose `Content-Disposition` is not `form-data`, such as `attachment`, is a `400`, as RFC 7578 requires. Such a part was accepted as an uploaded file, or as a field if it had no filename ([#232](https://github.com/dart-backend/angel/issues/232))

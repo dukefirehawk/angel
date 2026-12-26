@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -340,10 +341,41 @@ void main() {
         (req, res, jwt) =>
             res.headers['x-next'] = '/?jwt=${Uri.encodeComponent(jwt)}',
       ),
+      (
+        'header, encoded twice',
+        (req, res, jwt) => res.headers['x-next'] = Uri.encodeComponent(
+          '/?jwt=${Uri.encodeComponent(jwt)}',
+        ),
+      ),
+      (
+        'header, in place of one before',
+        (req, res, jwt) =>
+            res.headers['x-before'] = base64.encode(utf8.encode(jwt)),
+      ),
       ('cookie', (req, res, jwt) => res.cookies.add(Cookie('jwt', jwt))),
+      (
+        'cookies, split',
+        (req, res, jwt) {
+          var parts = jwt.split('.');
+          res.cookies
+            ..clear()
+            ..add(Cookie('payload', parts.take(2).join('.')))
+            ..add(Cookie('signature', parts.last));
+        },
+      ),
+      (
+        'text, that waits for a finalizer',
+        (req, res, jwt) {
+          app.responseFinalizers.add(
+            (req, res) => Future.delayed(const Duration(milliseconds: 30)),
+          );
+          res.write(jwt);
+        },
+      ),
     ]) {
       test('gives no JWT to the client in its $name', () async {
         late String issued;
+        var isQueued = name.contains('finalizer');
         app.post(
           '/written',
           auth.authenticate(
@@ -351,8 +383,6 @@ void main() {
             AngelAuthOptions(
               callback: (req, res, jwt) async {
                 issued = jwt;
-                res.headers['retry-after'] = '60';
-                res.cookies.add(Cookie('theme', 'dark'));
                 await write(req, res, jwt);
                 refuse();
               },
@@ -360,28 +390,63 @@ void main() {
           ),
           middleware: [
             (req, ResponseContext res) {
-              res
-                ..useBuffer()
-                ..write(' ');
+              res.headers['x-before'] = 'kept';
+              res.cookies.add(Cookie('theme', 'dark'));
+              if (!isQueued) {
+                res
+                  ..useBuffer()
+                  ..write(' ');
+              }
               return true;
             },
           ],
         );
         var got = await send('POST', '/written', body: right);
         expect(got.status, 403);
-        var sent = '${got.body}\n${got.headers}';
-        expect(sent, isNot(contains(issued)));
-        expect(sent, isNot(contains(Uri.encodeComponent(issued))));
+        expect('${got.body}\n${got.headers}', isNot(contains(issued)));
         // What was written before the login, and the error.
-        expect(got.body, startsWith(' {'));
+        expect(got.body, startsWith(isQueued ? '{' : ' {'));
         expect((json.decode(got.body) as Map)['status_code'], 403);
-        // The rest is of the app.
-        expect(got.headers.value('retry-after'), '60');
+        // As before the callback, and no more.
+        expect(got.headers.value('x-before'), 'kept');
+        for (var header in ['x-token', 'x-next']) {
+          expect(got.headers.value(header), isNull);
+        }
         expect(got.cookies.map((cookie) => cookie.name), ['theme']);
         await pumpEventQueue();
         expect(told, isEmpty);
       });
     }
+
+    test('keeps what waited for a finalizer before it', () async {
+      var done = Completer<void>();
+      app.responseFinalizers.add((req, res) => done.future);
+      app.post('/queued', (RequestContext req, ResponseContext res) async {
+        res
+          ..statusCode = 202
+          ..write('before ');
+        try {
+          await auth.authenticate(
+            'local',
+            AngelAuthOptions(
+              callback: (req, res, jwt) {
+                res
+                  ..statusCode = 201
+                  ..write(jwt);
+                refuse();
+              },
+            ),
+          )(req, res);
+        } on AngelHttpException {
+          res.write('after');
+        }
+        done.complete();
+        await res.close();
+      });
+      var got = await send('POST', '/queued', body: right);
+      expect((got.status, got.body), (202, 'before after'));
+      expect(got.cookies, isEmpty);
+    });
 
     // The browser has the cookie, or will get it, whatever is thrown after.
     for (var isClosed in [false, true]) {

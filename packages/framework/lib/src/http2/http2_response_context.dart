@@ -6,6 +6,7 @@ import 'package:angel3_framework/angel3_framework.dart' hide Header;
 import 'package:http2/transport.dart';
 import 'package:meta/meta.dart';
 
+import '../core/queued_writes.dart';
 import 'default_headers.dart';
 import 'http2_request_context.dart';
 
@@ -261,6 +262,15 @@ class Http2ResponseContext extends ResponseContext<ServerTransportStream> {
     } else {
       stream.sendData(data);
     }
+  }
+
+  @override
+  int get unsentLength => _queued.byteLength + super.unsentLength;
+
+  @override
+  void discardUnsent({int keep = 0}) {
+    if (!isOpen) return;
+    super.discardUnsent(keep: _queued.discardAfter(keep));
   }
 
   void _flushQueued() {
