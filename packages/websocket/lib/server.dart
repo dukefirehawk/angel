@@ -609,12 +609,19 @@ class AngelWebSocket {
     var container = req.container;
     if (container == null || !container.has<AngelAuth>()) return null;
     var auth = container.make<AngelAuth>();
+    // As AngelAuth does, but before the upgrade also if the JWT is not read.
+    var authorizations = req.headers?['authorization'] ?? const [];
+    if (authorizations.length > 1) {
+      throw AngelHttpException.badRequest(
+        message: 'The request has more than one Authorization header.',
+      );
+    }
     if (auth.isLoggedOut(req)) return null;
     // Sent to another site's socket too.
     var untrusted =
         allowedOrigins.isEmpty &&
         auth.allowCookie &&
-        req.headers?.value('authorization') == null &&
+        authorizations.isEmpty &&
         req.cookies.any((c) => c.name == 'token');
     // Read of the request otherwise, by a `Future<User>` below, or by the
     // checks and hooks of the socket's actions, as the request stays open.
@@ -1133,10 +1140,12 @@ class AngelWebSocket {
       });
 
   /// Throws a `403 Forbidden` if [allowedOrigins] does not allow the origin
-  /// of [req].
+  /// of [req], or if it has several.
   void _checkOrigin(RequestContext req) {
-    var origin = req.headers?.value('origin');
-    if (allowedOrigins.isNotEmpty && !allowedOrigins.contains(origin)) {
+    if (allowedOrigins.isEmpty) return;
+    var origins = req.headers?['origin'] ?? const [];
+    var origin = origins.isEmpty ? null : origins.join(', ');
+    if (origins.length > 1 || !allowedOrigins.contains(origin)) {
       throw AngelHttpException.forbidden(
         message:
             'WebSocket connections are not allowed from the origin "$origin".',

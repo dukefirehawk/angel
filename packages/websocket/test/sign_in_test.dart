@@ -127,6 +127,58 @@ void signIns<U>(String kind) => group('$kind:', () {
     );
   }
 
+  /// The status that an upgrade request of these very [headers] is answered:
+  /// a client of `dart:io` sends only one header of a name.
+  Future<int> upgrade(List<(String, String)> headers) async {
+    var socket = await Socket.connect(url.host, url.port);
+    socket.write(
+      [
+        'GET ${url.path} HTTP/1.1',
+        'Host: ${url.authority}',
+        'Connection: Upgrade',
+        'Upgrade: websocket',
+        'Sec-WebSocket-Version: 13',
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+        for (var (name, value) in headers) '$name: $value',
+        '\r\n',
+      ].join('\r\n'),
+    );
+    try {
+      var line = await socket
+          .cast<List<int>>()
+          .transform(latin1.decoder)
+          .first
+          .timeout(const Duration(seconds: 3));
+      return int.parse(line.split(' ')[1]);
+    } finally {
+      socket.destroy();
+    }
+  }
+
+  for (var allowAuth in [true, false]) {
+    test('several Authorization headers are a 400'
+        '${allowAuth ? '' : ', without allowAuth'}', () async {
+      sockets = AngelWebSocket(app, allowAuth: allowAuth);
+      await start();
+      var bearer = ('Authorization', 'Bearer ${jwtOf('bob')}');
+      expect(await upgrade([bearer, ('Authorization', 'Basic YTpi')]), 400);
+      expect(await upgrade([bearer, bearer]), 400);
+      expect(await upgrade([bearer]), 101);
+      expect(await upgrade([]), 101);
+    });
+  }
+
+  test('several Origin headers are a 403', () async {
+    sockets = AngelWebSocket(app, allowedOrigins: ['https://a.example']);
+    await start();
+    const own = ('Origin', 'https://a.example');
+    const other = ('Origin', 'https://b.example');
+    expect(await upgrade([own, other]), 403);
+    expect(await upgrade([other, own]), 403);
+    expect(await upgrade([other]), 403);
+    expect(await upgrade([own]), 101);
+  });
+
   /// The role of [socket], which is the ID of its user, or the status of the
   /// error, which that of requireAuthentication must match.
   Future<Object> whois(WebSocketContext socket) async {
