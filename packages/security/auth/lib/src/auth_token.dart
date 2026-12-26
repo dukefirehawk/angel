@@ -55,6 +55,9 @@ class AuthToken {
   /// How long the token is valid after [issuedAt], in milliseconds, or `-1`
   /// for ever. With any other below 0, as of a time left that has passed, it has
   /// expired already.
+  ///
+  /// Give one that you calculate as `max(0, left)`: a time that ended 1 ms ago is
+  /// `-1` too.
   num lifeSpan;
   String userId;
   late DateTime issuedAt;
@@ -76,10 +79,19 @@ class AuthToken {
     }
   }
 
-  /// When the token stops being valid, or `null` if it never does.
-  DateTime? get expiresAt => lifeSpan == -1
-      ? null
-      : issuedAt.add(Duration(milliseconds: lifeSpan.toInt()));
+  /// The latest [DateTime], in milliseconds since the epoch.
+  static const int _latest = 8640000000000000;
+
+  /// When the token stops being valid, or `null` if it never does: at most the
+  /// latest [DateTime], in the year 275760.
+  DateTime? get expiresAt {
+    if (lifeSpan == -1) return null;
+    // As a double, which does not overflow.
+    var end = issuedAt.millisecondsSinceEpoch + lifeSpan.toDouble();
+    return end.abs() < _latest
+        ? issuedAt.add(Duration(milliseconds: lifeSpan.toInt()))
+        : DateTime.fromMillisecondsSinceEpoch(end > 0 ? _latest : -_latest);
+  }
 
   /// Whether the token is no longer valid at [now] (default: now).
   bool isExpired([DateTime? now]) {
@@ -96,7 +108,7 @@ class AuthToken {
   /// `exp`, are read too.
   ///
   /// Throws a [FormatException] for claims of the wrong types, and for an
-  /// `exp` before `iat`.
+  /// `exp` before `iat`, or claims that are no date.
   factory AuthToken.fromMap(Map<String, dynamic> data) {
     var sub = data['sub'];
     if (sub is! String) throw FormatException('Missing `sub` claim.');
@@ -115,6 +127,13 @@ class AuthToken {
       issuedAt = DateTime.parse(iat);
       lifeSpan = exp is num ? exp : -1;
     } else if (iat is num) {
+      // One that no DateTime can be.
+      if (!((iat * 1000).abs() <= _latest)) {
+        throw FormatException('The `iat` claim is out of range.');
+      }
+      if (exp is num && !((exp - iat) * 1000).isFinite) {
+        throw FormatException('The `exp` claim is out of range.');
+      }
       issuedAt = DateTime.fromMillisecondsSinceEpoch((iat * 1000).round());
       lifeSpan = exp is num ? ((exp - iat) * 1000).round() : -1;
     } else {
@@ -203,10 +222,14 @@ class AuthToken {
   /// since the epoch, as standard JWTs have them.
   Map<String, dynamic> toJson() {
     var iat = issuedAt.millisecondsSinceEpoch / 1000;
+    var exp = iat + lifeSpan / 1000;
+    if (!(exp.abs() * 1000 < _latest)) {
+      exp = (expiresAt?.millisecondsSinceEpoch ?? 0) / 1000;
+    }
     return _splayify({
       'iss': 'angel3_auth',
       'aud': ipAddress,
-      if (lifeSpan != -1) 'exp': iat + lifeSpan / 1000,
+      if (lifeSpan != -1) 'exp': exp,
       'iat': iat,
       'sub': userId,
       'pld': _splayify(payload),

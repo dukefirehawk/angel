@@ -49,6 +49,9 @@ class AngelAuth<User> {
   /// SHA-256, as RFC 7518 asks for.
   static const int _minKeyLength = 32;
 
+  /// The longest that browsers keep a cookie.
+  static const Duration _longestCookie = Duration(days: 400);
+
   /// If `true` (default), then JWT's will be stored and retrieved from a `token` cookie.
   final bool allowCookie;
 
@@ -190,11 +193,14 @@ class AngelAuth<User> {
 
   /// `jwtLifeSpan` - should be in *milliseconds*; default:
   /// [defaultJwtLifeSpan], one day. `-1` makes JWTs valid for ever; any other
-  /// below 0 throws an [ArgumentError], as does one of [maxRenewedLifeSpan].
+  /// below 0, or one that is infinite, throws an [ArgumentError], as does one of
+  /// [maxRenewedLifeSpan].
   ///
   /// `jwtKey` signs the JWTs: give 32 random ASCII characters or more, of a
   /// secret. A shorter one is warned about, and an empty one, with which anyone
-  /// could make a JWT, throws an [ArgumentError]. Without one, it is random.
+  /// could make a JWT, throws an [ArgumentError]. So is one with characters
+  /// beyond Latin-1, of which only the low byte counts. Without one, it is
+  /// random.
   AngelAuth({
     String? jwtKey,
     required this.serializer,
@@ -218,11 +224,11 @@ class AngelAuth<User> {
       ('jwtLifeSpan', jwtLifeSpan),
       ('maxRenewedLifeSpan', maxRenewedLifeSpan),
     ]) {
-      if (value != null && value < 0 && value != -1) {
+      if (value != null && (!value.isFinite || (value < 0 && value != -1))) {
         throw ArgumentError.value(
           value,
           name,
-          'must be 0 or more, or -1 for no limit',
+          'must be 0 or more, and finite, or -1 for no limit',
         );
       }
     }
@@ -238,6 +244,13 @@ class AngelAuth<User> {
       _log.warning(
         'The jwtKey has ${jwtKey.length} characters: one who guesses it can '
         'sign in as anyone. Use $_minKeyLength random ones or more.',
+      );
+    }
+    if (jwtKey != null && jwtKey.codeUnits.any((unit) => unit > 0xff)) {
+      _log.warning(
+        'The jwtKey has characters beyond Latin-1, of which only the low byte '
+        'counts, so it is easier to guess than it looks. Use random ASCII '
+        'ones: that signs everyone out once.',
       );
     }
     _hs256 = Hmac(sha256, (jwtKey ?? _randomString()).codeUnits);
@@ -1262,10 +1275,11 @@ class AngelAuth<User> {
   /// keeps sending it.
   ///
   /// With an `Authorization` header of another scheme, as Basic, it is
-  /// `null`, even if the request has the cookie or the query parameter.
+  /// `null`, even if the request has the cookie or the query parameter. With
+  /// several of those headers, it throws a 400.
   String? getJwt(RequestContext req) {
     // Other schemes (e.g. Basic) are for the strategies.
-    if (req.headers?.value('Authorization') != null) return _bearerJwt(req);
+    if (authorizationOf(req) != null) return _bearerJwt(req);
 
     var ofCookie = _cookieJwt(req);
     if (ofCookie != null &&
@@ -1284,28 +1298,35 @@ class AngelAuth<User> {
 
   /// The JWT of a `Bearer` `Authorization` header of [req], if any.
   String? _bearerJwt(RequestContext req) {
-    var header = req.headers?.value('Authorization');
+    var header = authorizationOf(req);
     return header == null
         ? null
         : _rgxBearer.firstMatch(header)?.group(1)?.trim();
   }
 
+  /// The JWT of the `token` cookie of [req], if any. A browser sends several if
+  /// the [cookiePath] or [cookieDomain] was changed: the first that can sign its
+  /// user in, or else that can be revived, or else the first.
   String? _cookieJwt(RequestContext req) {
     if (!allowCookie) return null;
-    for (var cookie in req.cookies) {
-      if (cookie.name == 'token' && cookie.value.isNotEmpty) {
-        return cookie.value;
-      }
-    }
-    return null;
+    var jwts = [
+      for (var cookie in req.cookies)
+        if (cookie.name == 'token' && cookie.value.isNotEmpty) cookie.value,
+    ];
+    if (jwts.length < 2) return jwts.firstOrNull;
+    var revivableAt = DateTime.now().subtract(reviveGracePeriod);
+    return jwts.where((jwt) => !_isUnusable(req, jwt)).firstOrNull ??
+        jwts.where((jwt) => !_isUnusable(req, jwt, revivableAt)).firstOrNull ??
+        jwts.first;
   }
 
   /// Whether [jwt] can sign no one in to [req], whoever its user is: one that
-  /// has expired, is malformed, or is of another key or IP address.
-  bool _isUnusable(RequestContext req, String jwt) {
+  /// has expired at [now] (default: now), is malformed, or is of another key or
+  /// IP address.
+  bool _isUnusable(RequestContext req, String jwt, [DateTime? now]) {
     try {
       var token = AuthToken.validate(jwt, _hs256);
-      return token.isExpired() || (enforceIp && req.ip != token.ipAddress);
+      return token.isExpired(now) || (enforceIp && req.ip != token.ipAddress);
     } on AngelHttpException {
       return true;
     }
@@ -1315,7 +1336,7 @@ class AngelAuth<User> {
   /// cookie, which a browser keeps sending, also if it signs no one in.
   @internal
   bool isJwtOfCookie(RequestContext req) {
-    if (req.headers?.value('Authorization') != null) return false;
+    if (authorizationOf(req) != null) return false;
     var ofCookie = _cookieJwt(req);
     return ofCookie != null && getJwt(req) == ofCookie;
   }
@@ -1336,11 +1357,15 @@ class AngelAuth<User> {
     if (res.cookies.any((c) => c.name == 'token')) return;
 
     var cookie = Cookie('token', jwt);
-    var expiry = token.expiresAt?.add(reviveGracePeriod);
-    if (expiry == null && _jwtLifeSpan > 0) {
-      // Not the default lifespan of protectCookie, but the longest that
-      // browsers keep a cookie.
-      expiry = DateTime.now().add(const Duration(days: 400));
+    var longest = DateTime.now().add(_longestCookie);
+    var expiry = token.expiresAt;
+    // Not after the longest, as one of a long lifespan may have no later date.
+    if (expiry != null && expiry.isBefore(longest)) {
+      expiry = expiry.add(reviveGracePeriod);
+    }
+    if (expiry == null ? _jwtLifeSpan > 0 : expiry.isAfter(longest)) {
+      // Not the default lifespan of protectCookie.
+      expiry = longest;
     }
     if (expiry != null) {
       var left = expiry.difference(DateTime.now()).inMilliseconds;
@@ -1396,7 +1421,7 @@ class AngelAuth<User> {
       cookie.secure = true;
     }
 
-    var lifeSpan = _jwtLifeSpan;
+    var lifeSpan = min(_jwtLifeSpan, _longestCookie.inMilliseconds);
     // Both or neither, as browsers have `Max-Age` go before `Expires`.
     if (lifeSpan > 0 && cookie.maxAge == null && cookie.expires == null) {
       cookie
@@ -1641,6 +1666,12 @@ class AngelAuth<User> {
           var undo = _begin(req, res, token, result, isNew: !hasExisting);
           var login = _state(req)!.session!;
           Object? answer;
+          User? userOfAnswer;
+          var isJson =
+              authOption.callback == null &&
+              authOption.successRedirect?.isNotEmpty != true &&
+              authOption.canRespondWithJson &&
+              req.accepts('application/json');
           try {
             answer = await authOption.tokenCallback?.call(
               req,
@@ -1652,6 +1683,13 @@ class AngelAuth<User> {
             // one of its own; it may not be JSON.
             token = _state(req)?.session?.issued ?? token;
             jwt = token.serialize(_hs256);
+            // Before the login is accepted, which an error of it refuses.
+            if (answer == null &&
+                isJson &&
+                !hasExisting &&
+                identical(_state(req)?.session, login)) {
+              userOfAnswer = await deserializer(userId);
+            }
           } catch (_) {
             undo();
             rethrow;
@@ -1708,13 +1746,12 @@ class AngelAuth<User> {
           if (authOption.successRedirect?.isNotEmpty == true) {
             await res.redirect(authOption.successRedirect);
             return false;
-          } else if (authOption.canRespondWithJson &&
-              req.accepts('application/json')) {
+          } else if (isJson) {
             var user = !isKept
                 ? session.owner
                 : hasExisting
                 ? result
-                : await deserializer(userId);
+                : userOfAnswer;
             return {'data': user, 'token': jwt};
           }
 

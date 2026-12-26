@@ -1,5 +1,18 @@
 import 'package:angel3_framework/angel3_framework.dart';
 
+/// The `Authorization` header of [req], if any, or a 400 if it has several, as
+/// it is not known which of them counts.
+String? authorizationOf(RequestContext req) {
+  var values = req.headers?['authorization'];
+  if (values == null || values.isEmpty) return null;
+  if (values.length > 1) {
+    throw AngelHttpException.badRequest(
+      message: 'The request has more than one Authorization header.',
+    );
+  }
+  return values.single;
+}
+
 /// The value registered for [req] as [type], as its user, if any: not one of
 /// the container of its app, or of an app it is mounted on, as a `Map` of
 /// settings, which is of every request. A factory there does not run, and what
