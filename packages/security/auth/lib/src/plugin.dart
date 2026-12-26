@@ -692,31 +692,60 @@ class AngelAuth<User> {
   /// JWT that the request came with, and not of a login: a login or a logout
   /// made while that was read goes before it, and so does an
   /// [ignoreRequestJwt].
+  ///
+  /// [then] runs in the same step as that, so that no logout comes between.
   Future<void> _signIn(
     RequestContext req,
     AuthToken token,
     User user, {
     bool isOfJwt = false,
+    void Function()? then,
   }) async {
     var container = _containerOf(req);
     // The JWT is only read of a request that has no state yet.
     bool isLate() =>
         isOfJwt && (_state(req) != null || _isJwtIgnored[req] == true);
     if (isLate()) return;
-    var owner = user;
-    var known = _userOfRequest(req);
-    if (known == null) {
-      var registered = registeredUser(req, _typeOf(user));
-      if (registered != null) known = (registered.$1 as User,);
+    var type = _typeOf(user);
+    (User,)? known;
+    var isSame = true;
+    while (true) {
+      known = _userOfRequest(req);
+      if (known == null) {
+        var registered = registeredUser(req, type);
+        if (registered != null) known = (registered.$1 as User,);
+      }
+      isSame = true;
+      if (known == null || identical(known.$1, user)) break;
+      // The registration, as a factory makes another user each time.
+      var state = _state(req);
+      var registration = container.registrationOf<User>(type);
+      isSame = await serializer(known.$1) == token.userId;
+      if (isLate()) return;
+      // Otherwise it has another user since, or none, as of a logout.
+      if (identical(_state(req), state) &&
+          container.registrationOf<User>(type) == registration) {
+        break;
+      }
     }
+    if (isSame) _startSession(req, token, user, known, isOfJwt: isOfJwt);
+    then?.call();
+  }
+
+  /// Makes [token] that of [req], with [user], or the one [known] of it
+  /// already, who is the same.
+  void _startSession(
+    RequestContext req,
+    AuthToken token,
+    User user,
+    (User,)? known, {
+    required bool isOfJwt,
+  }) {
+    var container = req.container!, owner = user;
     if (known == null) {
       container.replaceSingleton<User>(user);
     } else {
       owner = known.$1;
-      if (!identical(owner, user) && await serializer(owner) != token.userId) {
-        return;
-      }
-      if (isLate()) return;
       var session = _state(req)?.session;
       if (session != null && identical(session.owner, owner)) {
         if (!isOfJwt) _replaceFutureUser(req);
@@ -1389,7 +1418,8 @@ class AngelAuth<User> {
   ///
   /// Any other result is considered an authenticated user, and terminates the loop.
   ///
-  /// Of a request that has a user already, as of its JWT, no strategy runs:
+  /// Of a request that has a user already, as of its JWT once that is read, or
+  /// then of a `Future<User>` that a handler registered, no strategy runs:
   /// the credentials it sent are not checked, and that user gets a new JWT, of
   /// the payload of the current one, and its lifespan, up to
   /// [maxRenewedLifeSpan]. After a [logout], a strategy does run.
@@ -1431,7 +1461,11 @@ class AngelAuth<User> {
           _log.warning('RequestContext.container is null');
         }
 
-        var existing = _userOfRequest(req);
+        var before = _state(req);
+        // A `Future<User>` goes before the JWT, as for the checks.
+        var existing = _sessionOfJwt(req) == null
+            ? _userOfRequest(req)
+            : await _findUser(req);
         var hasExisting = existing != null;
         var result = hasExisting
             ? existing.$1
@@ -1441,6 +1475,13 @@ class AngelAuth<User> {
           return result;
         } else if (result != null && result != false) {
           var userId = await serializer(result);
+          // Logged out meanwhile: the credentials count, as after a logout.
+          if (hasExisting &&
+              isLoggedOut(req) &&
+              !identical(_state(req), before)) {
+            i--;
+            continue;
+          }
 
           // The JWT that a user who is signed in already has.
           AuthToken? current;
@@ -1585,9 +1626,15 @@ class AngelAuth<User> {
   /// accepted; if it is refused, this one is undone with it.
   Future login(AuthToken token, RequestContext req, ResponseContext res) async {
     var user = await _userOf(token.userId);
-    await _signIn(req, token, user);
-    if (allowCookie) _setTokenCookie(res, token, token.serialize(_hs256));
-    _tell(req, _onLogin, user);
+    await _signIn(
+      req,
+      token,
+      user,
+      then: () {
+        if (allowCookie) _setTokenCookie(res, token, token.serialize(_hs256));
+        _tell(req, _onLogin, user);
+      },
+    );
   }
 
   /// Log a user in on-demand, of [userId]. Throws a 403 if the user does
@@ -1604,9 +1651,15 @@ class AngelAuth<User> {
       lifeSpan: _jwtLifeSpan,
       ipAddress: req.ip,
     );
-    await _signIn(req, token, user);
-    if (allowCookie) _setTokenCookie(res, token, token.serialize(_hs256));
-    _tell(req, _onLogin, user);
+    await _signIn(
+      req,
+      token,
+      user,
+      then: () {
+        if (allowCookie) _setTokenCookie(res, token, token.serialize(_hs256));
+        _tell(req, _onLogin, user);
+      },
+    );
   }
 
   /// The user of [req], as its JWT has it, even if no handler asked for it

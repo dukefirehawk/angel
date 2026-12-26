@@ -386,15 +386,30 @@ void main() {
   group('after a logout,', () {
     late AngelAuth<User> auth;
 
+    /// What the serializer waits for, if anything.
+    Completer<void>? serializing;
+
+    /// As [serializing], of the deserializer.
+    Completer<void>? deserializing;
+
     /// What [handler] answers, of an app of [auth].
     Future<Object?> run(
-      Future<Object?> Function(RequestContext req, ResponseContext res) handler,
-    ) async {
+      Future<Object?> Function(RequestContext req, ResponseContext res)
+      handler, {
+      String as = 'bob',
+    }) async {
       var app = Angel();
+      serializing = deserializing = null;
       auth = AngelAuth<User>(
         jwtKey: 'key',
-        serializer: (user) => user.id,
-        deserializer: (id) => users[id]!,
+        serializer: (user) async {
+          await serializing?.future;
+          return user.id;
+        },
+        deserializer: (id) async {
+          await deserializing?.future;
+          return users[id]!;
+        },
         authoritiesOf: (user, token) => Authorities.fromClaims(token.payload),
         enforceIp: false,
       );
@@ -403,7 +418,7 @@ void main() {
       );
       await app.configure(auth.configureServer);
       app.post('/', handler);
-      var got = await send(app, 'POST', '/', body: login('bob'));
+      var got = await send(app, 'POST', '/', body: login(as));
       expect(got.status, 200, reason: got.body);
       return json.decode(got.body);
     }
@@ -450,6 +465,170 @@ void main() {
         'roles': ['of $id'],
       },
     );
+
+    /// Whom [req] is of, as handlers, the checks and the browser have it.
+    Future<List<Object?>> all(RequestContext req, ResponseContext res) async {
+      Future<Object?> of(Future<Object?> Function() get) async {
+        try {
+          return switch (await get()) {
+            User user => user.id,
+            AuthToken token => token.userId,
+            Authorities authorities => authorities.roles.join(),
+            var other => other,
+          };
+        } on AngelHttpException catch (e) {
+          return e.statusCode;
+        }
+      }
+
+      var jwt = [
+        for (var cookie in res.cookies)
+          if (cookie.name == 'token') cookie.value,
+      ].single;
+      return [
+        await of(() => req.container!.makeAsync<User>()),
+        await of(() => req.container!.makeAsync<AuthToken>()),
+        await of(() => req.authorities),
+        await of(() async => await requireAuthentication<User>()(req, res)),
+        auth.currentUser(req)?.id,
+        auth.currentToken(req)?.userId,
+        auth.isLoggedOut(req),
+        jwt.isEmpty ? null : AuthToken.validate(jwt, auth.hmac).userId,
+      ];
+    }
+
+    void registerUser(RequestContext req, String kind, String id) {
+      var container = req.container!;
+      switch (kind) {
+        case 'singleton':
+          container.registerSingleton<User>(User(id));
+        case 'factory':
+          container.registerFactory<User>((_) => User(id));
+        case 'lazy singleton':
+          container.registerLazySingleton<User>((_) => User(id));
+      }
+    }
+
+    for (var kind in ['no user', 'singleton', 'factory', 'lazy singleton']) {
+      for (var byId in [false, true]) {
+        test('a ${byId ? 'loginById' : 'login'} that ends after it signs its '
+            'user in, beside a registered $kind', () async {
+          var got = await run((req, res) async {
+            registerUser(req, kind, 'bob');
+            var isWaiting = Completer<void>();
+            // Without a user, it does not ask the serializer.
+            if (kind == 'no user') {
+              deserializing = isWaiting;
+            } else {
+              serializing = isWaiting;
+            }
+            var token = tokenOf('bob');
+            Future<Object?> login() async => byId
+                ? auth.loginById('bob', req, res)
+                : auth.login(token, req, res);
+            var pending = login();
+            await pumpEventQueue();
+            serializing = null;
+            await auth.logout()(req, res);
+            isWaiting.complete();
+            await pending;
+            return all(req, res);
+          });
+          expect(got, [
+            'bob',
+            'bob',
+            byId ? '' : 'of bob',
+            true,
+            'bob',
+            'bob',
+            false,
+            'bob',
+          ]);
+        });
+      }
+    }
+
+    test('a login that ends during it leaves no JWT to the browser of a '
+        'request that is logged out', () async {
+      // Whichever is first, by however many steps.
+      for (var steps = 0; steps < 12; steps++) {
+        var got = await run((req, res) async {
+          var pending = auth.login(tokenOf('bob'), req, res);
+          for (var i = 0; i < steps; i++) {
+            await null;
+          }
+          await auth.logout()(req, res);
+          await pending;
+          return all(req, res);
+        });
+        got as List;
+        expect(got.last, got[4], reason: '$steps steps');
+        expect(got[6], got[4] == null, reason: '$steps steps');
+      }
+    });
+
+    test('a login does not sign its user in beside another, registered while '
+        'it waited', () async {
+      var got = await run((req, res) async {
+        registerUser(req, 'singleton', 'bob');
+        var isWaiting = serializing = Completer<void>();
+        var pending = auth.login(tokenOf('bob'), req, res);
+        await pumpEventQueue();
+        serializing = null;
+        req.container!.replaceSingleton<User>(const User('alice'));
+        isWaiting.complete();
+        await pending;
+        return [auth.currentUser(req)?.id, auth.currentToken(req)?.userId];
+      });
+      expect(got, ['alice', null]);
+    });
+
+    for (var kind in ['singleton', 'factory']) {
+      for (var isRight in [false, true]) {
+        test('an authenticate that began before it checks the '
+            '${isRight ? 'right' : 'wrong'} credentials, beside a registered '
+            '$kind', () async {
+          var got = await run((req, res) async {
+            await req.parseBody();
+            registerUser(req, kind, 'bob');
+            var isWaiting = serializing = Completer<void>();
+            Future<Object?> authenticate() async {
+              try {
+                return await auth.authenticate(
+                  'local',
+                  AngelAuthOptions(callback: (req, res, jwt) => 'done'),
+                )(req, res);
+              } on AngelHttpException catch (e) {
+                return e.statusCode;
+              }
+            }
+
+            var pending = authenticate();
+            await pumpEventQueue();
+            serializing = null;
+            await auth.logout()(req, res);
+            isWaiting.complete();
+            return [await pending, ...await all(req, res)];
+          }, as: isRight ? 'alice' : 'nobody');
+          expect(
+            got,
+            isRight
+                ? [
+                    'done',
+                    'alice',
+                    'alice',
+                    '',
+                    true,
+                    'alice',
+                    'alice',
+                    false,
+                    'alice',
+                  ]
+                : [401, 401, 401, 401, 401, null, null, true, null],
+          );
+        });
+      }
+    }
 
     Future<Object?> idOf(FutureOr<Object?> Function() get) async {
       try {
@@ -1468,6 +1647,76 @@ void main() {
       return (found.single as Map)['by'];
     }
 
+    for (var (id, isRead, user, payload, runs)
+        in <(String?, bool, Object?, Object?, int)>[
+          // Another user, of whom the JWT is not.
+          ('alice', true, 'alice', <String, Object?>{}, 0),
+          (
+            'bob',
+            true,
+            'bob',
+            {
+              'roles': ['of the JWT'],
+            },
+            0,
+          ),
+          (
+            null,
+            true,
+            'bob',
+            {
+              'roles': ['of the JWT'],
+            },
+            0,
+          ),
+          ('down', true, 503, null, 0),
+          // Of a request whose user is not known yet, a strategy runs.
+          ('alice', false, 'carol', <String, Object?>{}, 1),
+        ]) {
+      test(
+        'authenticate gives a JWT of the user of ${id ?? 'no one'}'
+        '${isRead ? ', once a handler read the token' : ', unread'}',
+        () async {
+          var ran = 0;
+          var got = await run(id, (req, res) async {
+            auth.strategies['test'] = LocalAuthStrategy((_, _) {
+              ran++;
+              return const User('carol');
+            });
+            if (isRead) await token(req);
+            await req.parseBody();
+            req.bodyAsMap.addAll({'username': 'carol', 'password': 'right'});
+            AuthToken? issued;
+            var answer = await of(
+              () async => await auth.authenticate(
+                'test',
+                AngelAuthOptions(
+                  callback: (req, res, jwt) {
+                    issued = AuthToken.validate(jwt, auth.hmac);
+                    return 'done';
+                  },
+                ),
+              )(req, res),
+            );
+            return [
+              answer == 'done' ? issued!.userId : answer,
+              issued?.payload,
+              ran,
+              auth.currentUser(req)?.id,
+              auth.currentToken(req)?.userId,
+            ];
+          });
+          expect(got, [
+            user,
+            payload,
+            runs,
+            user == 503 ? 'bob' : user,
+            user == 503 ? 'bob' : user,
+          ]);
+        },
+      );
+    }
+
     var checks =
         <String, Future<Object?> Function(RequestContext, ResponseContext)>{
           'requireAuthentication': (req, res) async {
@@ -1961,7 +2210,7 @@ void main() {
               '${isRefused ? 'refused' : 'accepted'} later, no user of the '
               'login', () async {
             // A request that is signed in already renews its own JWT.
-            var by = jwt == 'read' ? 'bob' : 'alice';
+            var by = jwt == 'read' ? id ?? 'bob' : 'alice';
             var got = await run(
               (req, res, reading) async {
                 if (jwt == 'read') {
@@ -1969,14 +2218,22 @@ void main() {
                   await reading;
                 }
                 var isFound = Completer<void>();
-                req.container!.registerLazySingleton<Future<User>>((_) async {
-                  await isFound.future;
+                // A login of a request that has the user of its JWT asks for
+                // this one too, and is not to wait for its own callback.
+                var isPrompt = false;
+                Future<User> find(Container _) async {
+                  if (!isPrompt) await isFound.future;
                   return id == null
                       ? throw AngelHttpException.notAuthenticated()
                       : User(id);
-                });
+                }
+
+                jwt == 'read'
+                    ? req.container!.registerFactory<Future<User>>(find)
+                    : req.container!.registerLazySingleton<Future<User>>(find);
                 var values = Future.wait([waiting(req, res), check(req, res)]);
                 await pumpEventQueue();
+                isPrompt = true;
                 late List<Object?> during;
                 var login = auth.authenticate(
                   'local',
@@ -1988,7 +2245,11 @@ void main() {
                       during = await values;
                       // Code of the callback itself has the user of the login.
                       expect(await check(req, res), true);
-                      expect((await waiting(req, res)).take(3), [by, by, by]);
+                      expect((await waiting(req, res)).take(3), [
+                        by,
+                        by,
+                        by == 'key' ? 'none' : by,
+                      ]);
                       if (isRefused) throw AngelHttpException.forbidden();
                       return null;
                     },
