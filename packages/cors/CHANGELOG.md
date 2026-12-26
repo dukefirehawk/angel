@@ -28,7 +28,6 @@
 * **Example:** Allows headers, not a method, in `allowedHeaders`, and its `dynamicCors` no longer allows every origin
 * **Docs:** The README tells how to install and use the package, and how to migrate from 9.x, and `CorsOptions.credentials` tells that browsers refuse credentials with the default `origin` of `'*'`
 
-
 ## 9.1.0
 
 * Require Dart >= 3.13

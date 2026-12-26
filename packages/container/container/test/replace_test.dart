@@ -207,6 +207,49 @@ void main() {
     });
   });
 
+  group('registrationOf', () {
+    test('is equal for the same registration, and runs no factory', () {
+      var child = container.createChild();
+      expect(child.registrationOf<String>(), isNull);
+      container.registerFactory<String>((_) => fail('It ran.'));
+      var ofFactory = child.registrationOf<String>();
+      expect(ofFactory, isNotNull);
+      expect(child.registrationOf(String), ofFactory);
+      expect(child.registrationOf(String).hashCode, ofFactory.hashCode);
+      expect(container.registrationOf<String>(), ofFactory);
+      child.registerSingleton<String>('a');
+      var ofSingleton = child.registrationOf<String>();
+      expect(ofSingleton, isNot(ofFactory));
+      child.replaceSingleton<String>('b');
+      expect(child.registrationOf<String>(), isNot(ofSingleton));
+      child.unregisterSingleton<String>();
+      expect(child.registrationOf<String>(), ofFactory);
+      container.replaceFactory<String>((_) => fail('It ran.'));
+      expect(child.registrationOf<String>(), isNot(ofFactory));
+    });
+
+    test('of the same factory in another container is another', () {
+      String make(Container _) => 'a';
+      container.registerFactory<String>(make);
+      var before = container.registrationOf<String>();
+      container.runScoped(() {
+        expect(container.registrationOf<String>(), before);
+        container.registerFactory<String>(make);
+        expect(container.registrationOf<String>(), isNot(before));
+      });
+      expect(container.registrationOf<String>(), before);
+    });
+
+    test('of a lazy singleton stays the same once it is made', () {
+      container.registerLazySingleton<String>((_) => 'a');
+      var child = container.createChild();
+      var before = child.registrationOf<String>();
+      expect(child.make<String>(), 'a');
+      expect(child.registrationOf<String>(), before);
+      expect(container.registrationOf<String>(), before);
+    });
+  });
+
   group('hasBelow', () {
     late Container child;
     setUp(() => child = container.createChild());

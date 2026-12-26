@@ -408,6 +408,42 @@ void main() {
       return json.decode(got.body);
     }
 
+    for (var (name, error) in <(String, Object Function())>[
+      ('a 503', AngelHttpException.unavailable),
+      ('an Error', () => StateError('down')),
+    ]) {
+      for (var isFuture in [false, true]) {
+        test('of a user that a ${isFuture ? 'Future' : 'factory'} fails to '
+            'give with $name, there is none', () async {
+          var got = await run((req, res) async {
+            var container = req.container!;
+            isFuture
+                ? container.registerFactory<Future<User>>(
+                    (_) async => throw error(),
+                  )
+                : container.registerFactory<User>((_) => throw error());
+            expect(await auth.logout()(req, res), isTrue);
+            Object? status;
+            try {
+              await requireAuthentication<User>()(req, res);
+            } on AngelHttpException catch (e) {
+              status = e.statusCode;
+            }
+            return [
+              for (var cookie in res.cookies) [cookie.name, cookie.maxAge],
+              auth.isLoggedOut(req),
+              status,
+            ];
+          });
+          expect(got, [
+            ['token', 0],
+            true,
+            401,
+          ]);
+        });
+      }
+    }
+
     AuthToken tokenOf(String id) => AuthToken(
       userId: id,
       payload: {
@@ -1587,6 +1623,666 @@ void main() {
         return [await auth.findUser(req), auth.currentUser(req)?.id];
       }, reads: true);
       expect(got, [true, 'bob']);
+    });
+
+    for (var kind in ['singleton', 'lazy singleton', 'factory', 'scope']) {
+      test(
+        'registered as a $kind, after one that gave none, is asked',
+        () async {
+          for (var isFirst in [false, true]) {
+            var got = await run(null, (req, res) async {
+              if (isFirst) await token(req);
+              await requireAuthentication<User>()(req, res);
+              var before = auth.currentUser(req)?.id,
+                  container = req.container!;
+              var alice = User('alice');
+              Future<Object?> check() async {
+                await requireAuthentication<User>()(req, res);
+                return all(req);
+              }
+
+              var after = switch (kind) {
+                'scope' => await container.runScoped(() {
+                  container.registerFactory<Future<User>>((_) async => alice);
+                  return check();
+                }),
+                _ => await () {
+                  switch (kind) {
+                    case 'singleton':
+                      container.replaceSingleton<Future<User>>(
+                        Future.value(alice),
+                      );
+                    case 'lazy singleton':
+                      container.replaceFactory<Future<User>>((c) {
+                        return c.replaceSingleton<Future<User>>(
+                          Future.value(alice),
+                        );
+                      });
+                    default:
+                      container.replaceFactory<Future<User>>(
+                        (_) async => alice,
+                      );
+                  }
+                  return check();
+                }(),
+              };
+              return [before, after, auth.currentUser(req)?.id];
+            }, isFactory: true);
+            expect(got, [
+              'bob',
+              ['alice', 'alice', 'alice', null, 401, 401],
+              kind == 'scope' ? 'bob' : 'alice',
+            ], reason: 'token first: $isFirst');
+          }
+        },
+      );
+    }
+
+    test('that gave none is not asked again in a scope', () async {
+      var got = await run(null, (req, res) async {
+        await requireAuthentication<User>()(req, res);
+        var before = asked;
+        await req.container!.runScoped(
+          () async => requireAuthentication<User>()(req, res),
+        );
+        return [asked - before, auth.currentUser(req)?.id];
+      }, isFactory: true);
+      expect(got, [0, 'bob']);
+    });
+  });
+
+  group('a JWT that is still being read', () {
+    late AngelAuth<User> auth;
+    late Completer<void> isRead;
+
+    /// What [handler] gives, of a request whose JWT, of bob, it started to
+    /// read: it goes on once [isRead] completes.
+    Future<Got> run(
+      Future<Object?> Function(
+        RequestContext req,
+        ResponseContext res,
+        Future<Object?> reading,
+      )
+      handler, {
+      String as = 'bob',
+      bool reads = true,
+      bool sendsJwt = true,
+    }) async {
+      var app = Angel();
+      isRead = Completer();
+      auth = AngelAuth<User>(
+        jwtKey: 'key',
+        serializer: (user) => user.id,
+        deserializer: (id) async {
+          await isRead.future;
+          return users[id]!;
+        },
+        authoritiesOf: (user, token) => Authorities.fromClaims(token.payload),
+        enforceIp: false,
+      );
+      auth.strategies['local'] = LocalAuthStrategy(
+        (username, password) => users[username],
+      );
+      await app.configure(auth.configureServer);
+      app.post('/', (RequestContext req, ResponseContext res) async {
+        await req.parseBody();
+        var reading = !reads
+            ? Future<Object?>.value()
+            : req.container!.makeAsync<AuthToken>().then<Object?>(
+                (token) => token.userId,
+                onError: (Object e) => (e as AngelHttpException).statusCode,
+              );
+        return handler(req, res, reading);
+      });
+      var jwt = AuthToken(
+        userId: 'bob',
+        lifeSpan: 60000,
+        payload: {
+          'roles': ['old'],
+        },
+      );
+      return await send(
+        app,
+        'POST',
+        '/',
+        cookie: sendsJwt ? jwt.serialize(auth.hmac) : null,
+        body: login(as),
+      ).timeout(const Duration(seconds: 5));
+    }
+
+    Future<Object?> check(RequestContext req, ResponseContext res) async {
+      try {
+        return await requireAuthentication<User>()(req, res);
+      } on AngelHttpException catch (e) {
+        return e.statusCode;
+      }
+    }
+
+    test('does not sign in a request that was logged out', () async {
+      var got = await run((req, res, reading) async {
+        // Of an API key, so that the logout does not wait for the JWT.
+        req.container!.registerSingleton<User>(const User('alice'));
+        await auth.logout()(req, res);
+        isRead.complete();
+        return [
+          await reading,
+          auth.isLoggedOut(req),
+          auth.currentUser(req)?.id,
+          auth.currentToken(req)?.userId,
+          await check(req, res),
+        ];
+      });
+      expect(json.decode(got.body), [401, true, null, null, 401]);
+    });
+
+    test('does not replace a login after a logout', () async {
+      var got = await run((req, res, reading) async {
+        req.container!.registerSingleton<User>(const User('alice'));
+        await auth.logout()(req, res);
+        auth.signIn(req, AuthToken(userId: 'alice'), users['alice']!);
+        isRead.complete();
+        return [
+          await reading,
+          auth.currentUser(req)?.id,
+          auth.currentToken(req)?.userId,
+        ];
+      });
+      expect(json.decode(got.body), ['alice', 'alice', 'alice']);
+    });
+
+    /// What code of a handler that waits for the JWT gets.
+    Future<List<Object?>> waiting(RequestContext req, ResponseContext res) {
+      Future<Object?> of(Future<Object?> value) => value.then(
+        (value) => switch (value) {
+          User user => user.id,
+          AuthToken token => token.userId,
+          _ => value,
+        },
+        onError: (Object e) => (e as AngelHttpException).statusCode,
+      );
+      Future<Object?> owned() async {
+        var posts = HookedService(MapService());
+        for (var by in ['alice', 'bob']) {
+          await posts.create(<String, dynamic>{'by': by});
+        }
+        posts.beforeAll(restrictToOwner(field: 'by', idOf: (User u) => u.id));
+        var found = await posts.index({
+          '__requestctx': req,
+          '__responsectx': res,
+        });
+        return found.isEmpty ? 'none' : (found.single as Map)['by'];
+      }
+
+      return Future.wait([
+        of(req.container!.makeAsync<User>()),
+        of(req.container!.makeAsync<AuthToken>()),
+        of(owned()),
+        of(req.authorities.then((of) => of.roles.join())),
+      ]);
+    }
+
+    test('gives those who wait for it the user of a login since', () async {
+      var got = await run((req, res, reading) async {
+        var values = waiting(req, res);
+        await pumpEventQueue();
+        await auth.authenticate(
+          'local',
+          AngelAuthOptions(
+            tokenCallback: (req, res, token, user) {
+              token.payload['roles'] = ['new'];
+            },
+            callback: (req, res, jwt) => true,
+          ),
+        )(req, res);
+        isRead.complete();
+        return values;
+      }, as: 'alice');
+      expect(json.decode(got.body), ['alice', 'alice', 'alice', 'new']);
+    });
+
+    // The user of the login, too, is one that there was before it, if any.
+    for (var (first, prepare, expected, after)
+        in <
+          (
+            String,
+            FutureOr<Object?> Function(RequestContext, ResponseContext),
+            List<Object>,
+            List<String?>,
+          )
+        >[
+          (
+            'the JWT',
+            (req, res) => null,
+            ['bob', 'bob', 'bob', 'old'],
+            ['alice', 'bob'],
+          ),
+          (
+            'a registered user',
+            (req, res) =>
+                req.container!.registerSingleton<User>(const User('key')),
+            ['key', 401, 'none', 401],
+            ['key', 'key'],
+          ),
+          (
+            'a registered user of the JWT',
+            (req, res) => req.container!.registerSingleton<User>(User('bob')),
+            ['bob', 'bob', 'bob', 'old'],
+            ['bob', 'bob'],
+          ),
+          (
+            'an earlier login',
+            (req, res) => auth.signIn(
+              req,
+              AuthToken(
+                userId: 'key',
+                payload: {
+                  'roles': ['of key'],
+                },
+              ),
+              const User('key'),
+            ),
+            ['key', 'key', 'none', 'of key'],
+            ['key', 'key'],
+          ),
+          (
+            'a logout',
+            (req, res) {
+              req.container!.registerSingleton<User>(const User('key'));
+              return auth.logout()(req, res);
+            },
+            [401, 401, 401, 401],
+            ['alice', null],
+          ),
+          (
+            'an ignored JWT',
+            (req, res) => auth.ignoreRequestJwt(req),
+            [401, 401, 401, 401],
+            ['alice', null],
+          ),
+        ]) {
+      for (var isRefused in [false, true]) {
+        test(
+          'gives those who wait for it, during a login that is '
+          '${isRefused ? 'refused' : 'accepted'} later, the user of $first',
+          () async {
+            var got = await run((req, res, reading) async {
+              var values = waiting(req, res);
+              await pumpEventQueue();
+              await prepare(req, res);
+              late List<Object?> during;
+              var login = auth.authenticate(
+                'local',
+                AngelAuthOptions(
+                  tokenCallback: (req, res, token, user) async {
+                    isRead.complete();
+                    // Not after the login, which would never end.
+                    during = await values;
+                    if (isRefused) throw AngelHttpException.forbidden();
+                    return null;
+                  },
+                  callback: (req, res, jwt) => true,
+                ),
+              );
+              if (isRefused) {
+                await expectLater(
+                  () => login(req, res),
+                  throwsA(isA<AngelHttpException>()),
+                );
+              } else {
+                await login(req, res);
+              }
+              await check(req, res);
+              return [during, auth.currentUser(req)?.id];
+            }, as: 'alice');
+            expect(got.status, 200, reason: got.body);
+            expect(json.decode(got.body), [expected, after[isRefused ? 1 : 0]]);
+          },
+        );
+      }
+    }
+
+    // As of a middleware, by an API key that it looks up in a database.
+    for (var (id, sendsJwt, expected, after)
+        in <(String?, bool, List<Object>, String?)>[
+          (null, true, [401, 'bob', 'bob', 'old', true], 'bob'),
+          (null, false, [401, 401, 401, 401, 401], null),
+          ('key', true, ['key', 'bob', 'none', 401, true], 'key'),
+          ('key', false, ['key', 401, 'none', 401, true], 'key'),
+          ('bob', true, ['bob', 'bob', 'bob', 'old', true], 'bob'),
+        ]) {
+      for (var jwt in [
+        if (sendsJwt) ...['read', 'reading'],
+        'unread',
+      ]) {
+        for (var isRefused in [false, true]) {
+          test('gives those who wait for a Future of '
+              '${id ?? 'no user'}${sendsJwt ? '' : ', without a JWT'}'
+              ', of a JWT that is $jwt, during a login that is '
+              '${isRefused ? 'refused' : 'accepted'} later, no user of the '
+              'login', () async {
+            // A request that is signed in already renews its own JWT.
+            var by = jwt == 'read' ? 'bob' : 'alice';
+            var got = await run(
+              (req, res, reading) async {
+                if (jwt == 'read') {
+                  isRead.complete();
+                  await reading;
+                }
+                var isFound = Completer<void>();
+                req.container!.registerLazySingleton<Future<User>>((_) async {
+                  await isFound.future;
+                  return id == null
+                      ? throw AngelHttpException.notAuthenticated()
+                      : User(id);
+                });
+                var values = Future.wait([waiting(req, res), check(req, res)]);
+                await pumpEventQueue();
+                late List<Object?> during;
+                var login = auth.authenticate(
+                  'local',
+                  AngelAuthOptions(
+                    tokenCallback: (req, res, token, user) async {
+                      isFound.complete();
+                      await pumpEventQueue();
+                      if (jwt != 'read') isRead.complete();
+                      during = await values;
+                      // Code of the callback itself has the user of the login.
+                      expect(await check(req, res), true);
+                      expect((await waiting(req, res)).take(3), [by, by, by]);
+                      if (isRefused) throw AngelHttpException.forbidden();
+                      return null;
+                    },
+                    callback: (req, res, jwt) => true,
+                  ),
+                );
+                if (isRefused) {
+                  await expectLater(
+                    () => login(req, res),
+                    throwsA(
+                      isA<AngelHttpException>().having(
+                        (e) => e.statusCode,
+                        'statusCode',
+                        403,
+                      ),
+                    ),
+                  );
+                } else {
+                  await login(req, res);
+                }
+                await check(req, res);
+                return [
+                  [...during.first as List, during.last],
+                  auth.currentUser(req)?.id,
+                ];
+              },
+              as: 'alice',
+              reads: jwt != 'unread',
+              sendsJwt: sendsJwt,
+            );
+            expect(got.status, 200, reason: got.body);
+            expect(json.decode(got.body), [
+              // The container has the user of a JWT that was read.
+              [jwt == 'read' ? 'bob' : expected.first, ...expected.skip(1)],
+              isRefused ? after : by,
+            ]);
+          });
+        }
+      }
+    }
+
+    for (var (id, isRefused, expected) in <(String?, bool, List<Object>)>[
+      (null, false, [401, 'alice', 'alice', 'new']),
+      (null, true, [401, 'bob', 'bob', 'old']),
+      ('key', false, ['key', 'alice', 'none', 'new']),
+      ('key', true, ['key', 'bob', 'none', 401]),
+    ]) {
+      test(
+        'gives those who waited for a Future of ${id ?? 'no user'} first the '
+        'user of the request once a login that began meanwhile is '
+        '${isRefused ? 'refused' : 'accepted'}',
+        () async {
+          var got = await run(
+            (req, res, reading) async {
+              var isFound = Completer<void>();
+              req.container!.registerLazySingleton<Future<User>>((_) async {
+                await isFound.future;
+                return id == null
+                    ? throw AngelHttpException.notAuthenticated()
+                    : User(id);
+              });
+              var values = waiting(req, res);
+              await pumpEventQueue();
+              var login = auth.authenticate(
+                'local',
+                AngelAuthOptions(
+                  tokenCallback: (req, res, token, user) async {
+                    token.payload['roles'] = ['new'];
+                    isFound.complete();
+                    await pumpEventQueue();
+                    if (isRefused) throw AngelHttpException.forbidden();
+                    return null;
+                  },
+                  callback: (req, res, jwt) => true,
+                ),
+              );
+              try {
+                await login(req, res);
+              } on AngelHttpException catch (e) {
+                expect((isRefused, e.statusCode), (true, 403));
+              }
+              isRead.complete();
+              return values;
+            },
+            as: 'alice',
+            reads: false,
+          );
+          expect(got.status, 200, reason: got.body);
+          expect(json.decode(got.body), expected);
+        },
+      );
+    }
+
+    test('gives those who waited for a Future of no user first no user of a '
+        'second login, after one that was refused', () async {
+      var got = await run(
+        (req, res, reading) async {
+          var isFound = Completer<void>();
+          req.container!.registerLazySingleton<Future<User>>((_) async {
+            await isFound.future;
+            throw AngelHttpException.notAuthenticated();
+          });
+          var values = waiting(req, res);
+          await pumpEventQueue();
+          late List<Object?> during;
+          for (var completer in [isFound, isRead]) {
+            var login = auth.authenticate(
+              'local',
+              AngelAuthOptions(
+                tokenCallback: (req, res, token, user) async {
+                  completer.complete();
+                  await pumpEventQueue();
+                  if (completer == isRead) during = await values;
+                  throw AngelHttpException.forbidden();
+                },
+              ),
+            );
+            await expectLater(
+              () => login(req, res),
+              throwsA(isA<AngelHttpException>()),
+            );
+          }
+          return during;
+        },
+        as: 'alice',
+        reads: false,
+      );
+      expect(got.status, 200, reason: got.body);
+      expect(json.decode(got.body), [401, 'bob', 'bob', 'old']);
+    });
+
+    test('gives those who wait for it a user registered since', () async {
+      var got = await run((req, res, reading) async {
+        var values = waiting(req, res);
+        await pumpEventQueue();
+        req.container!.registerSingleton<User>(const User('alice'));
+        isRead.complete();
+        return values;
+      });
+      expect(json.decode(got.body), ['alice', 401, 'alice', 401]);
+    });
+
+    for (var isKnown in [false, true]) {
+      test('does not count once it is ignored'
+          '${isKnown ? ', beside a registered user' : ''}', () async {
+        var got = await run((req, res, reading) async {
+          var values = waiting(req, res);
+          await pumpEventQueue();
+          // Of the same user, but not with the roles of the JWT.
+          if (isKnown) req.container!.registerSingleton<User>(User('bob'));
+          auth.ignoreRequestJwt(req);
+          isRead.complete();
+          return [
+            await values,
+            await check(req, res),
+            auth.currentUser(req)?.id,
+            auth.currentToken(req)?.userId,
+            await waiting(req, res),
+          ];
+        });
+        var none = isKnown ? ['bob', 401, 'bob', 401] : [401, 401, 401, 401];
+        expect(json.decode(got.body), [
+          none,
+          isKnown ? true : 401,
+          isKnown ? 'bob' : null,
+          null,
+          none,
+        ]);
+      });
+    }
+
+    test('that was read keeps its user once it is ignored', () async {
+      var got = await run((req, res, reading) async {
+        isRead.complete();
+        await reading;
+        auth.ignoreRequestJwt(req);
+        return waiting(req, res);
+      });
+      expect(json.decode(got.body), ['bob', 'bob', 'bob', 'old']);
+    });
+
+    test('that is ignored during a login that is refused stays so', () async {
+      var got = await run((req, res, reading) async {
+        await expectLater(
+          () => auth.authenticate(
+            'local',
+            AngelAuthOptions(
+              tokenCallback: (req, res, token, user) {
+                auth.ignoreRequestJwt(req);
+                throw AngelHttpException.forbidden();
+              },
+            ),
+          )(req, res),
+          throwsA(isA<AngelHttpException>()),
+        );
+        isRead.complete();
+        return [await reading, await check(req, res)];
+      });
+      expect(json.decode(got.body), [401, 401]);
+    });
+
+    for (var logsOut in [false, true]) {
+      test('during a login that is refused is of the request after it'
+          '${logsOut ? ', also if that logged out' : ''}', () async {
+        var got = await run((req, res, reading) async {
+          await expectLater(
+            () => auth.authenticate(
+              'local',
+              AngelAuthOptions(
+                tokenCallback: (req, res, token, user) async {
+                  if (logsOut) await auth.logout()(req, res);
+                  isRead.complete();
+                  await reading;
+                  throw AngelHttpException.forbidden();
+                },
+              ),
+            )(req, res),
+            throwsA(isA<AngelHttpException>()),
+          );
+          return [
+            await check(req, res),
+            auth.currentUser(req)?.id,
+            auth.currentToken(req)?.userId,
+            [...(await req.authorities).roles],
+          ];
+        });
+        expect(got.status, 200, reason: got.body);
+        expect(json.decode(got.body), [
+          true,
+          'bob',
+          'bob',
+          ['old'],
+        ]);
+      });
+    }
+
+    test('that is ignored stays so after a login that is refused', () async {
+      // For its [auth], as it reads the JWT before it can be ignored.
+      await run((req, res, reading) async => isRead.complete());
+      var app = Angel();
+      await app.configure(auth.configureServer);
+      app.post('/', (RequestContext req, ResponseContext res) async {
+        await req.parseBody();
+        auth.ignoreRequestJwt(req);
+        await expectLater(
+          () => auth.authenticate(
+            'local',
+            AngelAuthOptions(
+              tokenCallback: (req, res, token, user) =>
+                  throw AngelHttpException.forbidden(),
+            ),
+          )(req, res),
+          throwsA(isA<AngelHttpException>()),
+        );
+        return [await check(req, res)];
+      });
+      var got = await send(
+        app,
+        'POST',
+        '/',
+        cookie: AuthToken(userId: 'bob').serialize(auth.hmac),
+        body: login('bob'),
+      );
+      expect(json.decode(got.body), [401]);
+    });
+
+    test('does not take the place of the token of a login', () async {
+      late AuthToken ofLogin;
+      var isKept = false;
+      Set<String>? roles;
+      var got = await run((req, res, reading) async {
+        var answer = await auth.authenticate(
+          'local',
+          AngelAuthOptions(
+            tokenCallback: (req, res, token, user) async {
+              ofLogin = token;
+              token.payload['roles'] = ['new'];
+              isRead.complete();
+              await reading;
+              isKept = identical(auth.currentToken(req), token);
+              return null;
+            },
+          ),
+        )(req, res);
+        isKept = isKept && identical(auth.currentToken(req), ofLogin);
+        roles = (await req.authorities).roles;
+        return answer;
+      });
+      var answer = json.decode(got.body) as Map;
+      var token = AuthToken.validate(answer['token'] as String, auth.hmac);
+      expect(token.payload['roles'], ['new']);
+      expect(roles, {'new'});
+      expect(isKept, isTrue);
+      expect(token.lifeSpan, AngelAuth.defaultJwtLifeSpan);
     });
   });
 

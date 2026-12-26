@@ -465,6 +465,33 @@ class Container {
     return false;
   }
 
+  /// What [make] resolves the given type with, a singleton or a factory of
+  /// this container or of the nearest parent that has one, or `null` if there
+  /// is none. It runs no factory.
+  ///
+  /// The value only serves to be compared: it is equal to that of another call
+  /// if the registration is the same, in the same container. A singleton that
+  /// a factory of [registerLazySingleton] made is of that factory.
+  ///
+  /// It tells whether a type was registered anew since, as in a scope.
+  Object? registrationOf<T>([Type? type]) {
+    var t2 = type ?? T;
+    for (
+      Container? search = _current;
+      search != null;
+      search = search._parent
+    ) {
+      if (search._singletons.containsKey(t2) &&
+          !search._madeTypes.contains(t2)) {
+        return _Registration(search, search._singletons[t2]);
+      }
+      if (search._factories[t2] case var factory?) {
+        return _Registration(search, factory);
+      }
+    }
+    return null;
+  }
+
   /// Whether this container itself has a singleton of the given type that
   /// [registerSingleton] may replace, of an `overridable` [replaceSingleton].
   bool isOverridable<T>([Type? type]) =>
@@ -539,4 +566,23 @@ class Container {
     _namedSingletons[name] = object;
     return object;
   }
+}
+
+/// A singleton or a factory, [value], of [container], for
+/// [Container.registrationOf]: equal to another of the same one.
+class _Registration {
+  final Container container;
+  final Object? value;
+
+  _Registration(this.container, this.value);
+
+  @override
+  bool operator ==(Object other) =>
+      other is _Registration &&
+      identical(other.container, container) &&
+      identical(other.value, value);
+
+  @override
+  int get hashCode =>
+      Object.hash(identityHashCode(container), identityHashCode(value));
 }

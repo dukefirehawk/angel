@@ -247,7 +247,12 @@ class AngelAuth<User> {
     // a logout.
     appContainer.registerFactory<Future<_AuthResult<User>>>((container) async {
       var state = _state(container.make<RequestContext>());
-      if (state == null) return container.make<_JwtResult<User>>().result;
+      if (state == null) {
+        if (_isJwtIgnored[container.make<RequestContext>()] == true) {
+          throw AngelHttpException.notAuthenticated();
+        }
+        return container.make<_JwtResult<User>>().result;
+      }
       // Signed in already, as by a login, whatever JWT it came with; or logged
       // out.
       var session = state.session;
@@ -264,7 +269,12 @@ class AngelAuth<User> {
       if (_sessionOfJwt(req) case var session?) return session.token;
       if (_userOfRequest(req) != null) return (await _sessionOf(req)).token;
       var result = await container.makeAsync<_AuthResult<User>>();
-      return result.token;
+      // Of a user that a handler registered while the JWT was read, whose
+      // it may not be.
+      if (_state(req)?.session == null && _userOfRequest(req) != null) {
+        return (await _sessionOf(req)).token;
+      }
+      return _tokenOfResult(result);
     });
 
     // Not a lazy singleton, which would keep the first result, even a 401,
@@ -300,8 +310,55 @@ class AngelAuth<User> {
   Future<User> _futureUserOf(Container container) async {
     var known = _userOfRequest(container.make<RequestContext>());
     if (known != null) return known.$1;
-    return (await container.makeAsync<_AuthResult<User>>()).user;
+    return _userOfJwt(container);
   }
+
+  /// The user of the JWT of the request of [container], or the one that the
+  /// request got while that was read, as of a login, or a 401: not of a login
+  /// that may still be refused.
+  Future<User> _userOfJwt(Container container) async {
+    var req = container.make<RequestContext>();
+    try {
+      var result = await _resultFor(req);
+      return _acceptedUser(req)?.$1 ?? result.user;
+    } catch (_) {
+      if (_acceptedUser(req) case (var user,)) return user;
+      rethrow;
+    }
+  }
+
+  /// The user and token of the JWT of [req], or those of its session, or a
+  /// 401: not of a login that began while the caller waited for another, and
+  /// may still be refused, but of what the request was before it.
+  Future<_AuthResult<User>> _resultFor(RequestContext req) async {
+    var container = req.container!, login = _loginMeanwhile(req);
+    if (login == null) return container.makeAsync<_AuthResult<User>>();
+    var state = login.before!.state;
+    if (state?.session case var session?) {
+      return _AuthResult(session.owner, session.token);
+    }
+    if (state != null || _isJwtIgnored[req] == true) {
+      throw AngelHttpException.notAuthenticated();
+    }
+    return container.make<_JwtResult<User>>().result;
+  }
+
+  /// The login of [req] that may still be refused, if any, for code that
+  /// waited for its user since before that: `null` if the `tokenCallback`
+  /// logged the request out.
+  _Session<User>? _loginMeanwhile(RequestContext req) =>
+      isLoggedOut(req) ? null : _outerLogin(req);
+
+  /// The user that [req] has already, if any, as [_userOfRequest]: that of
+  /// before a login whose `tokenCallback` runs, unless that logged it out.
+  (User,)? _acceptedUser(RequestContext req) {
+    var login = _loginMeanwhile(req);
+    return login == null ? _userOfRequest(req) : login.before!.user;
+  }
+
+  /// The token of [result], or a 401 if the JWT is not of its user.
+  AuthToken _tokenOfResult(_AuthResult<User> result) =>
+      result.token ?? (throw _notOfUser());
 
   /// Whom [req] is signed in as, or that it is logged out, once it is known:
   /// kept in its container, as its [User] is, so that a login of an action of
@@ -346,17 +403,19 @@ class AngelAuth<User> {
   /// as that of a listener of a WebSocket.
   final Expando<bool> _foundNone = Expando('foundNone');
 
-  /// The requests whose `Future<User>` gave no user, which is not asked again
-  /// once they have the user of their JWT.
-  final Expando<bool> _hasNoOther = Expando('hasNoOther');
+  /// The registration of the last `Future<User>` of a request that gave no
+  /// user, which is not asked again once the request has the user of its JWT.
+  /// Another, registered since, or in a scope, is.
+  final Expando<Object> _hasNoOther = Expando('hasNoOther');
 
   /// The session of [req], if its user is only that of the JWT it came with,
   /// as once a handler read its [AuthToken]: a `Future<User>` that a handler
   /// registered goes before it, and [findUser] has not asked it yet.
   _Session<User>? _sessionOfJwt(RequestContext req) {
     var session = _state(req)?.session;
-    if (session == null || !session.isOfJwt || _hasNoOther[req] == true) {
-      return null;
+    if (session == null || !session.isOfJwt) return null;
+    if (_hasNoOther[req] case var asked?) {
+      if (req.container!.registrationOf<Future<User>>() == asked) return null;
     }
     var known = _userOfRequest(req);
     return known != null && identical(known.$1, session.owner) ? session : null;
@@ -370,36 +429,45 @@ class AngelAuth<User> {
   ///
   /// A request that has a user already, as of a login, also one made meanwhile,
   /// keeps it. That of its JWT, as once a handler read its [AuthToken], gives
-  /// way to the one found, and so does the JWT, if it is of another user.
+  /// way to the one found, and so does the JWT, if it is of another user. A
+  /// login made meanwhile that may still be refused does not count: whether
+  /// the request had a user before it is returned.
   ///
   /// For code that reads [currentUser] before any check, as `angel3_websocket`
   /// does before it upgrades a request.
-  Future<bool> findUser(RequestContext req) async {
+  Future<bool> findUser(RequestContext req) async =>
+      await _findUser(req) != null;
+
+  /// The user of [req], as [findUser] finds it, or `null`: if a login that may
+  /// still be refused began meanwhile, that of before it, which the request
+  /// itself does not have then.
+  Future<(User,)?> _findUser(RequestContext req) async {
     var ofJwt = _sessionOfJwt(req);
-    if (ofJwt == null && isSignedIn(req)) return true;
+    if (ofJwt == null && isSignedIn(req)) return _userOfRequest(req);
     var before = _state(req);
     if (User == dynamic ||
         (isLoggedOut(req) && !_isRegisteredSince(req, Future<User>)) ||
         identical(Zone.current[_findingKey], req) ||
         !isRegisteredFor(req, Future<User>)) {
-      return ofJwt != null;
+      return ofJwt == null ? null : (ofJwt.owner,);
     }
     User? user;
     Future<User>? finding;
+    var registration = req.container!.registrationOf<Future<User>>();
     try {
       var found = finding = runZoned<Future<User>>(
         () => req.container!.make<Future<User>>(),
         zoneValues: {_findingKey: req},
       );
-      if (_foundNone[found] == true) return isSignedIn(req);
+      if (_foundNone[found] == true) return _userOfRequest(req);
       user = await found;
     } on AngelHttpException catch (e) {
       if (e.statusCode != 401) rethrow;
     }
     if (user == null) {
       if (finding != null) _foundNone[finding] = true;
-      _hasNoOther[req] = true;
-      return isSignedIn(req);
+      _hasNoOther[req] = registration;
+      return _acceptedUser(req);
     }
     // Of the JWT, which the `Future<User>` may have read itself.
     var isSame = false;
@@ -408,13 +476,21 @@ class AngelAuth<User> {
     }
     // Got another meanwhile, as by a login, whose token would be of another
     // user.
+    if (_loginMeanwhile(req) case var login?) {
+      // Not registered, in place of the user of the login: it is asked for
+      // again if that is refused.
+      var (:state, user: known, token: _) = login.before!;
+      if (known != null && !(state?.session?.isOfJwt ?? false)) return known;
+      var isOut = state != null && state.isLoggedOut;
+      return isOut && !identical(state, before) ? null : (user,);
+    }
     ofJwt = _sessionOfJwt(req);
-    if (ofJwt == null && isSignedIn(req)) return true;
+    if (ofJwt == null && isSignedIn(req)) return _userOfRequest(req);
     // Logged out meanwhile: it is of before that.
-    if (isLoggedOut(req) && !identical(_state(req), before)) return false;
+    if (isLoggedOut(req) && !identical(_state(req), before)) return null;
     req.container!.replaceSingleton<User>(user, overridable: true);
     if (ofJwt != null) _leaveJwt(req, user, ofJwt, isSame: isSame);
-    return true;
+    return (user,);
   }
 
   /// Makes [user], that [findUser] found, the one of the session of the JWT of
@@ -453,10 +529,18 @@ class AngelAuth<User> {
   /// The user of [req], of its JWT if it has none yet, or a 401.
   @internal
   Future<User> userOf(RequestContext req) async {
-    if (await findUser(req)) {
-      if (_userOfRequest(req) case (var user,)) return user;
-    }
-    return (await req.container!.makeAsync<_AuthResult<User>>()).user;
+    if (await _findUser(req) case (var user,)) return user;
+    return _userOfJwt(req.container!);
+  }
+
+  /// Whether [req] has a user, as [userOf] gives it: `false` if it sent no JWT
+  /// either. One that is not valid is a 401.
+  @internal
+  Future<bool> hasUser(RequestContext req) async {
+    if (await _findUser(req) != null) return true;
+    if (getJwt(req) == null) return false;
+    await _userOfJwt(req.container!);
+    return true;
   }
 
   /// Whether [req] is signed in, without reading its JWT.
@@ -605,7 +689,9 @@ class AngelAuth<User> {
   /// Makes [user] and [token] those of the request, both or neither: a
   /// request that has a user keeps it, and gets [token] only if it has none of
   /// its own, and [token] is of the same user. [isOfJwt] if they are of the
-  /// JWT that the request came with, and not of a login.
+  /// JWT that the request came with, and not of a login: a login or a logout
+  /// made while that was read goes before it, and so does an
+  /// [ignoreRequestJwt].
   Future<void> _signIn(
     RequestContext req,
     AuthToken token,
@@ -613,6 +699,10 @@ class AngelAuth<User> {
     bool isOfJwt = false,
   }) async {
     var container = _containerOf(req);
+    // The JWT is only read of a request that has no state yet.
+    bool isLate() =>
+        isOfJwt && (_state(req) != null || _isJwtIgnored[req] == true);
+    if (isLate()) return;
     var owner = user;
     var known = _userOfRequest(req);
     if (known == null) {
@@ -626,6 +716,7 @@ class AngelAuth<User> {
       if (!identical(owner, user) && await serializer(owner) != token.userId) {
         return;
       }
+      if (isLate()) return;
       var session = _state(req)?.session;
       if (session != null && identical(session.owner, owner)) {
         if (!isOfJwt) _replaceFutureUser(req);
@@ -689,6 +780,11 @@ class AngelAuth<User> {
       token,
       isPending: true,
       outer: _pendingLogin(req),
+      before: (
+        state: _state(req),
+        user: _userOfRequest(req),
+        token: container.hasSingleton(AuthToken) ? _registeredToken(req) : null,
+      ),
     );
     container
       ..replaceSingleton<User>(user)
@@ -709,7 +805,10 @@ class AngelAuth<User> {
         if (!types.contains(type)) container.unregisterSingleton(type);
       }
       for (var MapEntry(key: type, :value) in before.entries) {
-        if (value == null) {
+        // Read again: one that finished during the login signed nobody in.
+        var isReread =
+            type == (_JwtResult<User>) && before[_State<User>] == null;
+        if (value == null || isReread) {
           container.unregisterSingleton(type);
         } else {
           container.replaceSingleton<dynamic>(
@@ -741,10 +840,23 @@ class AngelAuth<User> {
     return login;
   }
 
+  /// The first login of [req] that may still be refused, if any, whose
+  /// `tokenCallback` may have made others: what the request was before it is
+  /// what it is again if it is refused.
+  _Session<User>? _outerLogin(RequestContext req) {
+    _Session<User>? first;
+    for (var login = _state(req)?.login; login != null; login = login.outer) {
+      if (login.isPending) first = login;
+    }
+    return first;
+  }
+
   /// Ends [login], that [_begin] began for [req], as accepted, and tells
   /// [onLogin] and [onLogout] of those that its `tokenCallback` made.
   void _accept(RequestContext req, _Session<User> login) {
-    login.isPending = false;
+    login
+      ..isPending = false
+      ..before = null;
     for (var (stream, user) in login.events) {
       _tell(req, stream, user);
     }
@@ -894,8 +1006,12 @@ class AngelAuth<User> {
   Future<_Session<User>> _sessionOf(RequestContext req) async {
     var container = req.container!;
     var known = _userOfRequest(req);
-    if ((known == null || _sessionOfJwt(req) != null) && await findUser(req)) {
-      known = _userOfRequest(req);
+    if (known == null || _sessionOfJwt(req) != null) {
+      var found = await _findUser(req);
+      if (_loginMeanwhile(req) case var login?) {
+        return _sessionBefore(req, login, found);
+      }
+      if (found != null) known = _userOfRequest(req);
     }
 
     // The session, unless the request has got another user since, as a
@@ -912,7 +1028,13 @@ class AngelAuth<User> {
     var registered = _registeredToken(req);
     if (session == null && (known == null || registered == null)) {
       // Of its JWT, which starts a session, if it is of the same user.
-      await container.makeAsync<_AuthResult<User>>();
+      var result = await container.makeAsync<_AuthResult<User>>();
+      // Of a login that began while it was read, and may be refused.
+      if (known == null && _outerLogin(req) != null) {
+        var token = _tokenOfResult(result);
+        return _outerLogin(req)!.before!.state?.session ??
+            _Session(result.user, result.user, token);
+      }
       session = current();
     }
     if (session != null) {
@@ -933,10 +1055,54 @@ class AngelAuth<User> {
       }
     }
     _log.warning('The JWT is not of the user of the request');
-    throw AngelHttpException.notAuthenticated(
-      message: 'The JWT is not of the user of the request.',
-    );
+    throw _notOfUser();
   }
+
+  /// As [_sessionOf], of [req] as it was before [login], which began while
+  /// [found], its user then, was looked for, and may still be refused. Once the
+  /// login has ended, that of what the request is since.
+  Future<_Session<User>> _sessionBefore(
+    RequestContext req,
+    _Session<User> login,
+    (User,)? found,
+  ) async {
+    // Of another login since, if that may be refused too.
+    Future<_Session<User>> again() => switch (_loginMeanwhile(req)) {
+      null => _sessionOf(req),
+      var next => _sessionBefore(req, next, found),
+    };
+
+    var (:state, user: _, token: registered) = login.before!;
+    var session = state?.session;
+    if (found == null || (session == null && registered == null)) {
+      _AuthResult<User> result;
+      try {
+        result = await _resultFor(req);
+      } catch (_) {
+        if (identical(_loginMeanwhile(req), login)) rethrow;
+        return again();
+      }
+      if (!identical(_loginMeanwhile(req), login)) return again();
+      session = _Session(result.user, result.user, _tokenOfResult(result));
+    }
+    if (found == null) return session!;
+    var (user,) = found;
+    var token = session?.token ?? registered!;
+    if (await serializer(user) != token.userId) throw _notOfUser();
+    return session != null && identical(session.owner, user)
+        ? session
+        // Of a JWT read before, the roles are of the user found, as of
+        // [_leaveJwt].
+        : _Session(
+            user,
+            state?.session == null ? session?.user ?? user : user,
+            token,
+          );
+  }
+
+  AngelHttpException _notOfUser() => AngelHttpException.notAuthenticated(
+    message: 'The JWT is not of the user of the request.',
+  );
 
   /// The user and token of the JWT of [req], or a 401.
   Future<_AuthResult<User>> _resultOfJwt(
@@ -972,6 +1138,23 @@ class AngelAuth<User> {
       // The JWT came with the request: one of an `Authorization` header is
       // not put in a cookie, and one of a cookie is already there.
       await _signIn(req, token, user, isOfJwt: true);
+      // While it was read, the request may have signed in as another, or was
+      // logged out, or the JWT was ignored: it does not count then.
+      if (isLoggedOut(req)) throw AngelHttpException.notAuthenticated();
+      // Not of a login that may still be refused, nor after it, as its
+      // `tokenCallback` may wait for this: of what the request was before.
+      var login = _outerLogin(req);
+      var state = login == null ? _state(req) : login.before!.state;
+      if (state?.session case var session?) {
+        return _AuthResult(session.owner, session.token);
+      }
+      if (state != null || _isJwtIgnored[req] == true) {
+        throw AngelHttpException.notAuthenticated();
+      }
+      if (login?.before!.user case (var known,)) {
+        var isSame = await serializer(known) == token.userId;
+        return _AuthResult(known, isSame ? token : null);
+      }
       return _AuthResult(user, token);
     }
 
@@ -980,25 +1163,18 @@ class AngelAuth<User> {
 
   /// Makes the JWT of [req] not count: a later resolution of its user, as by
   /// the checks and hooks of this instance, finds none, and is a `401`, as
-  /// of a request without a JWT. Of a request that is signed in already, as
-  /// by a login, it changes nothing. One whose user a handler registered keeps
-  /// that user, without the roles of the JWT.
+  /// of a request without a JWT, also if the JWT is still being read. A request
+  /// that is signed in already, as by a login or by that JWT, stays so. One
+  /// whose user a handler registered keeps that user, without the roles of the
+  /// JWT.
   ///
   /// For a request whose JWT should not be trusted, such as the `token`
   /// cookie of a WebSocket's upgrade request, which a browser sends to a
   /// socket that another site opens too.
-  void ignoreRequestJwt(RequestContext req) {
-    var container = req.container;
-    if (container == null || _state(req)?.session != null) return;
-    var none = Future<_AuthResult<User>>.error(
-      AngelHttpException.notAuthenticated(),
-    )..ignore();
-    try {
-      container.registerSingleton<_JwtResult<User>>(_JwtResult(none));
-    } on StateError {
-      // Resolved already, as a 401, or as a user, which it then has.
-    }
-  }
+  void ignoreRequestJwt(RequestContext req) => _isJwtIgnored[req] = true;
+
+  /// The requests of [ignoreRequestJwt].
+  final Expando<bool> _isJwtIgnored = Expando('isJwtIgnored');
 
   /// Retrieves a JWT from a request, if any was sent at all: of a `Bearer`
   /// `Authorization` header, or else of the `token` cookie, if
@@ -1435,15 +1611,15 @@ class AngelAuth<User> {
 
   /// The user of [req], as its JWT has it, even if no handler asked for it
   /// yet, or `null` if it has none: no JWT, or one that cannot authenticate
-  /// it, as an expired one. Any other error, as of a [deserializer] that
-  /// fails, is logged, so that the user is still logged out.
+  /// it, as an expired one. Any other error, as of a [deserializer], or of a
+  /// factory that a handler registered, is logged, so that the user is still logged out.
   Future<User?> _userToLogOut(RequestContext req) async {
     var container = req.container;
     if (container == null) return null;
-    if (_sessionOfJwt(req) == null) {
-      if (_userOfRequest(req) case (var user,)) return user;
-    }
     try {
+      if (_sessionOfJwt(req) == null) {
+        if (_userOfRequest(req) case (var user,)) return user;
+      }
       if (await findUser(req)) return _userOfRequest(req)?.$1;
       // As requireAuthentication: of an app that this did not configure, or a
       // request of no JWT, there is no user to read.
@@ -1588,6 +1764,10 @@ class _Session<User> {
   /// The login whose `tokenCallback` made this one, if any.
   final _Session<User>? outer;
 
+  /// Of a login that [isPending]: whom the request was signed in as before it,
+  /// and its user and the token in its container.
+  ({_State<User>? state, (User,)? user, AuthToken? token})? before;
+
   /// The logins and logouts of the `tokenCallback`, told of once accepted.
   final List<(StreamController<User>, User)> events = [];
 
@@ -1603,6 +1783,7 @@ class _Session<User> {
     this.isOfJwt = false,
     this.isPending = false,
     this.outer,
+    this.before,
   }) : issued = token;
 }
 
@@ -1627,7 +1808,10 @@ Object? _copyOf(Object? value) => switch (value) {
 
 class _AuthResult<User> {
   final User user;
-  final AuthToken token;
+
+  /// `null` if the request has a [user] that a handler registered, and whose
+  /// the JWT is not.
+  final AuthToken? token;
 
   _AuthResult(this.user, this.token);
 }

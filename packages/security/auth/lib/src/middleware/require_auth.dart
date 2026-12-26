@@ -95,10 +95,7 @@ Future<bool> _hasUser<User>(RequestContext req) async {
   if (container == null) return false;
   var auth = container.has<AngelAuth>() ? container.make<AngelAuth>() : null;
   if (auth is AngelAuth<User> && auth.userType == User) {
-    if (await auth.findUser(req)) return true;
-    if (auth.getJwt(req) == null) return false;
-    await auth.userOf(req);
-    return true;
+    return auth.hasUser(req);
   }
   var known = auth == null
       ? registeredFor(req, User)

@@ -11,6 +11,7 @@
 * **Replacing singletons:** `Container.replaceSingleton` registers a singleton in place of the one a container has, `unregisterSingleton` removes it, and `hasSingleton` tells whether the container itself has one. They never change a parent: in a scope of `runScoped`, they end with it. With `overridable: true`, `registerSingleton` may replace the new one, which `isOverridable` tells. `angel3_auth` 10.4.0 needs them
 * **Replacing factories:** `Container.replaceFactory` registers a factory in place of the one a container has, and returns a function that puts the old one back. It never changes a parent. `angel3_auth` 10.4.0 needs it
 * **`hasSingletonUpTo`:** `Container.hasSingletonUpTo` looks for a singleton in a container and its parents, no further than the nearest that has one of another type; `hasUpTo` looks for a factory too. `angel3_auth` 10.4.0 needs them
+* **`registrationOf`:** `Container.registrationOf` gives a value that is equal as long as a type resolves to the same singleton or factory, and runs no factory. It tells whether a type was registered anew, as in a scope. `angel3_auth` 10.4.0 needs it
 * **`hasBelow`:** `Container.hasBelow` tells whether a type is registered in a container or its parents, up to a given one. It tells what is registered for a request from what the app gives every request. `angel3_auth` 10.4.0 needs it
 
 ### Fixes in 10.3.0

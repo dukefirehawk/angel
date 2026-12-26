@@ -49,19 +49,25 @@ void signIns<U>(String kind) => group('$kind:', () {
 
   var isDown = false;
 
+  /// What the deserializer waits for, if anything, as a slow database.
+  Future<void>? slow;
+
   /// The user that the deserializer gives each time, as from a cache.
   Member? cached;
 
   setUp(() async {
     isDown = false;
+    slow = null;
     cached = null;
     app = Angel();
     auth = AngelAuth<U>(
       jwtKey: 'key',
       serializer: (user) => (user as User).id,
-      deserializer: (id) => isDown
-          ? throw AngelHttpException.unavailable()
-          : (cached?.id == id ? cached : Member(id)) as U,
+      deserializer: (id) {
+        if (isDown) throw AngelHttpException.unavailable();
+        var user = (cached?.id == id ? cached : Member(id)) as U;
+        return slow?.then((_) => user) ?? user;
+      },
       authoritiesOf: (user, token) => Authorities(roles: {(user as User).id}),
       enforceIp: false,
     );
@@ -626,6 +632,24 @@ void signIns<U>(String kind) => group('$kind:', () {
       expect(await signIn('a'), 'authenticated');
       expect(await whois(socket), 'a');
     });
+  });
+
+  test('the cookie of another site does not count, also if a middleware '
+      'still reads it', () async {
+    var isRead = Completer<void>();
+    slow = isRead.future;
+    await start([
+      (req, res) {
+        req.container!.makeAsync<AuthToken>().ignore();
+        return true;
+      },
+    ]);
+    var (socket, signIn) = await connect({'cookie': 'token=${jwtOf('a')}'});
+    isRead.complete();
+    await pumpEventQueue();
+    expect(auth.currentUser(socket.request), isNull);
+    expect(auth.currentToken(socket.request), isNull);
+    expect(await signIn('b'), 'authenticated');
   });
 
   group('a client that switched users', () {
