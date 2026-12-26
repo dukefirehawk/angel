@@ -189,7 +189,8 @@ class AngelAuth<User> {
   }
 
   /// `jwtLifeSpan` - should be in *milliseconds*; default:
-  /// [defaultJwtLifeSpan], one day. `-1` makes JWTs valid for ever.
+  /// [defaultJwtLifeSpan], one day. `-1` makes JWTs valid for ever; any other
+  /// below 0 throws an [ArgumentError], as does one of [maxRenewedLifeSpan].
   ///
   /// `jwtKey` signs the JWTs: give 32 random ASCII characters or more, of a
   /// secret. A shorter one is warned about, and an empty one, with which anyone
@@ -213,6 +214,18 @@ class AngelAuth<User> {
     this.authoritiesOf,
     this.roleHierarchy,
   }) : super() {
+    for (var (name, value) in [
+      ('jwtLifeSpan', jwtLifeSpan),
+      ('maxRenewedLifeSpan', maxRenewedLifeSpan),
+    ]) {
+      if (value != null && value < 0 && value != -1) {
+        throw ArgumentError.value(
+          value,
+          name,
+          'must be 0 or more, or -1 for no limit',
+        );
+      }
+    }
     if (jwtKey != null && jwtKey.isEmpty) {
       throw ArgumentError.value(
         jwtKey,
@@ -1349,10 +1362,10 @@ class AngelAuth<User> {
   /// of a short life cannot be exchanged for one of a longer, but at most
   /// [maxRenewedLifeSpan], also if [token] never expires.
   num _renewedLifeSpan(AuthToken token) {
-    var lifeSpan = token.lifeSpan > -1 ? token.lifeSpan : -1;
+    var lifeSpan = token.lifeSpan;
     var longest = maxRenewedLifeSpan ?? _jwtLifeSpan;
-    if (longest < 0) return lifeSpan;
-    return lifeSpan < 0 ? longest : min(lifeSpan, longest);
+    if (longest == -1) return lifeSpan;
+    return lifeSpan == -1 ? longest : min(lifeSpan, longest);
   }
 
   /// The payload of a JWT issued in place of [token], of [user]: a copy, as a
@@ -1732,7 +1745,7 @@ class AngelAuth<User> {
   /// not check it. Throws a 403 if its user does not exist.
   ///
   /// Throws a 401 if [token] has expired, or, if [enforceIp], is of another IP
-  /// address; one that has none gets that of [req].
+  /// address. If it has none, a copy of it with that of [req] is used.
   ///
   /// Of a request whose user is known already, as of its JWT, the request
   /// keeps that user and token: the new one is of the cookie, and so of the
@@ -1745,8 +1758,17 @@ class AngelAuth<User> {
       _log.warning('Expired JWT');
       throw AngelHttpException.notAuthenticated(message: 'Expired JWT.');
     }
-    // Without one, the next request would be refused.
-    if (enforceIp) token.ipAddress ??= req.ip;
+    // Without one, the next request would be refused. A copy, as the app may
+    // log others in with the same token.
+    if (enforceIp && token.ipAddress == null) {
+      token = AuthToken(
+        userId: token.userId,
+        lifeSpan: token.lifeSpan,
+        issuedAt: token.issuedAt,
+        ipAddress: req.ip,
+        payload: _copyOf(token.payload) as Map<String, dynamic>,
+      );
+    }
     _checkIp(token, req);
 
     var user = await _userOf(token.userId);
@@ -1789,7 +1811,8 @@ class AngelAuth<User> {
   /// The user of [req], as its JWT has it, even if no handler asked for it
   /// yet, or `null` if it has none: no JWT, or one that cannot authenticate
   /// it, as an expired one. Any other error, as of a [deserializer], or of a
-  /// factory that a handler registered, is logged, so that the user is still logged out.
+  /// factory that a handler registered, is logged, so that the user is still
+  /// logged out: then it is the user of the JWT, if that was read already.
   Future<User?> _userToLogOut(RequestContext req) async {
     var container = req.container;
     if (container == null) return null;
@@ -1807,10 +1830,10 @@ class AngelAuth<User> {
     } on AngelHttpException catch (e) {
       if (e.statusCode == 401) return null;
       _log.warning('The user of a logout could not be read: $e');
-      return null;
+      return _sessionOfJwt(req)?.owner;
     } catch (e, st) {
       _log.warning('The user of a logout could not be read.', e, st);
-      return null;
+      return _sessionOfJwt(req)?.owner;
     }
   }
 

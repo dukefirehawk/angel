@@ -53,7 +53,8 @@ class AuthToken {
   String? ipAddress;
 
   /// How long the token is valid after [issuedAt], in milliseconds, or `-1`
-  /// for ever.
+  /// for ever. With any other below 0, as of a time left that has passed, it has
+  /// expired already.
   num lifeSpan;
   String userId;
   late DateTime issuedAt;
@@ -76,9 +77,9 @@ class AuthToken {
   }
 
   /// When the token stops being valid, or `null` if it never does.
-  DateTime? get expiresAt => lifeSpan > -1
-      ? issuedAt.add(Duration(milliseconds: lifeSpan.toInt()))
-      : null;
+  DateTime? get expiresAt => lifeSpan == -1
+      ? null
+      : issuedAt.add(Duration(milliseconds: lifeSpan.toInt()));
 
   /// Whether the token is no longer valid at [now] (default: now).
   bool isExpired([DateTime? now]) {
@@ -119,8 +120,8 @@ class AuthToken {
     } else {
       throw FormatException('Missing `iat` claim.');
     }
-    // A lifespan below 0 would be one without an end, as is the -1 of a token
-    // issued before 10.0.0.
+    // Expired before it was issued; one of -1 would be without an end, as is
+    // that of a token issued before 10.0.0.
     if (lifeSpan < 0 && exp != null && !(iat is String && exp == -1)) {
       throw FormatException('The `exp` claim is before `iat`.');
     }
@@ -205,7 +206,7 @@ class AuthToken {
     return _splayify({
       'iss': 'angel3_auth',
       'aud': ipAddress,
-      if (lifeSpan > -1) 'exp': iat + lifeSpan / 1000,
+      if (lifeSpan != -1) 'exp': iat + lifeSpan / 1000,
       'iat': iat,
       'sub': userId,
       'pld': _splayify(payload),
