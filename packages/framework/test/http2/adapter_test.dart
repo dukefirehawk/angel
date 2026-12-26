@@ -450,9 +450,11 @@ void main() {
     'close lets HTTP/2 and HTTP/1 requests finish, before the hooks',
     () async {
       var events = <String>[];
+      var arrived = {'h2': Completer<void>(), 'h1': Completer<void>()};
       var slow = Angel()
         ..shutdownHooks.add((_) => events.add('hook'))
         ..get('/slow/:name', (req, res) async {
+          arrived[req.params['name']]!.complete();
           await Future.delayed(const Duration(milliseconds: 300));
           events.add('${req.params['name']} responded');
           return 'done';
@@ -466,7 +468,7 @@ void main() {
       var root = Uri.parse('https://127.0.0.1:${server.port}');
       var h2Response = client.get(root.replace(path: '/slow/h2'));
       var h1Response = h1c.get(root.replace(path: '/slow/h1'));
-      await Future.delayed(const Duration(milliseconds: 100));
+      await Future.wait([for (var a in arrived.values) a.future]);
       await h2.close();
       expect((await h2Response).body, '"done"');
       expect((await h1Response).body, '"done"');

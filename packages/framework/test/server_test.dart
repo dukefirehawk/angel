@@ -50,8 +50,10 @@ void main() {
   test('close lets requests in progress finish, before the hooks', () async {
     var app = Angel();
     var events = <String>[];
+    var arrived = Completer<void>();
     app.shutdownHooks.add((app) => events.add('hook'));
     app.get('/slow', (req, res) async {
+      arrived.complete();
       await Future.delayed(const Duration(milliseconds: 300));
       events.add('responded');
       return 'done';
@@ -64,7 +66,7 @@ void main() {
         .getUrl(http.uri.replace(path: '/slow'))
         .then((rq) => rq.close())
         .then((rs) => rs.transform(utf8.decoder).join());
-    await Future.delayed(const Duration(milliseconds: 100));
+    await arrived.future;
     await http.close();
     expect(await response, '"done"');
     expect(events, ['responded', 'hook']);
@@ -72,8 +74,12 @@ void main() {
 
   test('close does not wait past closeTimeout', () async {
     var app = Angel();
+    var arrived = Completer<void>();
     var hung = Completer<void>();
-    app.get('/hang', (req, res) => hung.future);
+    app.get('/hang', (req, res) {
+      arrived.complete();
+      return hung.future;
+    });
     var http = AngelHttp(app)..closeTimeout = const Duration(milliseconds: 200);
     await http.startServer('127.0.0.1', 0);
     var client = HttpClient();
@@ -83,7 +89,7 @@ void main() {
         .then((rq) => rq.close())
         .then((rs) => rs.drain<void>())
         .then<Object?>((_) => null, onError: (Object e) => e);
-    await Future.delayed(const Duration(milliseconds: 100));
+    await arrived.future;
     await http.close().timeout(const Duration(seconds: 5));
     // Its connection was closed, rather than kept open.
     expect(await response.timeout(const Duration(seconds: 5)), isNotNull);
