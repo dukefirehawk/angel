@@ -24,7 +24,7 @@ class Rest extends BaseAngelClient {
     credentials,
     String authEndpoint = '/auth',
   }) async {
-    if (type == null || type == 'token') {
+    if (credentials == null && (type == null || type == 'token')) {
       var storedToken = window.localStorage.getItem('token');
       if (storedToken == null) {
         throw Exception(
@@ -32,18 +32,20 @@ class Rest extends BaseAngelClient {
         );
       }
 
-      var token = json.decode(storedToken);
-      credentials ??= {'token': token};
+      credentials = {'token': json.decode(storedToken)};
     }
 
-    final result = await super.authenticate(
+    return super.authenticate(
       type: type,
       credentials: credentials,
       authEndpoint: authEndpoint,
     );
+  }
+
+  @override
+  void signedIn(AngelAuthResult result) {
     window.localStorage.setItem('token', json.encode(authToken = result.token));
     window.localStorage.setItem('user', json.encode(result.data));
-    return result;
   }
 
   @override
@@ -54,59 +56,56 @@ class Rest extends BaseAngelClient {
   }) {
     var ctrl = StreamController<String>();
     var wnd = window.open(url, 'angel_client_auth_popup');
+    if (wnd == null) {
+      // Blocked by the browser, as one opened by no click of the user.
+      ctrl
+        ..addError(
+          AngelHttpException.notAuthenticated(
+            message: errorMessage ?? 'The browser blocked the popup window.',
+          ),
+        )
+        ..close();
+      return ctrl.stream;
+    }
+    Timer? timer;
+    late JSFunction listener;
 
-    //Timer t;
-    //StreamSubscription? sub;
-    Timer.periodic(Duration(milliseconds: 500), (timer) {
-      if (!ctrl.isClosed) {
-        if (wnd != null && wnd.closed) {
-          ctrl.addError(
-            AngelHttpException.notAuthenticated(
-              message:
-                  errorMessage ?? 'Authentication via popup window failed.',
-            ),
-          );
-          ctrl.close();
-          timer.cancel();
-          //sub?.cancel();
-        }
-      } else {
-        timer.cancel();
+    void done() {
+      timer?.cancel();
+      window.removeEventListener(eventName, listener);
+      ctrl.close();
+    }
+
+    // The token, of the event the popup fires on this window.
+    // A typed parameter, as a function converted with `toJS` may not take
+    // `dynamic`, which dart2js rejects.
+    listener = ((Event e) {
+      if (ctrl.isClosed) return;
+      ctrl.add((e as CustomEvent).detail.toString());
+      done();
+    }).toJS;
+    window.addEventListener(eventName, listener);
+
+    ctrl.onCancel = done;
+    timer = Timer.periodic(Duration(milliseconds: 500), (_) {
+      if (ctrl.isClosed) return;
+      if (wnd.closed) {
+        ctrl.addError(
+          AngelHttpException.notAuthenticated(
+            message: errorMessage ?? 'Authentication via popup window failed.',
+          ),
+        );
+        done();
       }
     });
 
-    EventListener? sub;
-    window.addEventListener(
-      eventName,
-      // A typed parameter, as a function converted with `toJS` may not take
-      // `dynamic`, which dart2js rejects.
-      sub = ((Event ev) {
-        var e = ev as CustomEvent;
-        if (!ctrl.isClosed) {
-          ctrl.add(e.detail.toString());
-          ctrl.close();
-          window.removeEventListener(eventName, sub);
-        }
-      }).toJS,
-    );
-
-    /* With dart:html
-    sub = window.on[eventName].listen((Event ev) {
-      var e = ev as CustomEvent;
-      if (!ctrl.isClosed) {
-        ctrl.add(e.detail.toString());
-        t.cancel();
-        ctrl.close();
-        sub!.cancel();
-      }
-    });
-    */
     return ctrl.stream;
   }
 
   @override
   Future logout() {
     window.localStorage.removeItem('token');
+    window.localStorage.removeItem('user');
     return super.logout();
   }
 }

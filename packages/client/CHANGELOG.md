@@ -1,5 +1,17 @@
 # Change Log
 
+## 10.1.1
+
+### Fixes in 10.1.1
+
+* **Security:** A sign-in no longer logs the headers of its response, which have the JWT in a `Set-Cookie`. Anyone who could read the logs could use it: if you keep such logs, delete those entries
+* **Security:** In a browser, `logout` removes the `user` from the `localStorage` too, where the user's data stayed for the next person
+* **Relative URLs:** `get`, `post` and the other methods send a relative URL to the host of the client's base URL. In command-line and Flutter apps they failed, and in a browser they went to the host of the page. `foo` is under the path of the base URL, and `/foo` is not. The query of the base URL is kept
+* **Signing in:** The `Rest` of `io.dart` and `flutter.dart` sends the token of a sign-in with later requests, as that of `browser.dart` does. You had to set `authToken`
+* **Another user:** A sign-in with credentials is sent without the token of an earlier one, whose user the server could keep
+* **`reviveJwt`:** In a browser, it sends the JWT it is given, also if the `localStorage` has none, where it threw
+* **Blocked popups:** `authenticateViaPopup` gives a `401` if the browser blocks the popup, where it never ended. It stops listening once it is done or cancelled
+
 ## 10.1.0
 
 ### Changes in 10.1.0

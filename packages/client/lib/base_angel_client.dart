@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart';
 import 'package:path/path.dart';
 import 'package:logging/logging.dart';
+import 'package:meta/meta.dart';
 
 import 'angel3_client.dart';
 
@@ -144,13 +145,20 @@ abstract class BaseAngelClient extends Angel {
     Response response;
 
     if (credentials != null) {
-      response = await post(
-        url,
-        body: json.encode(credentials),
-        headers: _writeHeaders,
-      );
+      var body = json.encode(credentials);
+      // Without the token of an earlier sign-in, whose user the server would
+      // keep. A request reads [authToken] before it first waits.
+      var token = authToken;
+      authToken = null;
+      Future<Response> sent;
+      try {
+        sent = sendUnstreamed('POST', url, _writeHeaders, body);
+      } finally {
+        authToken = token;
+      }
+      response = await sent;
     } else {
-      response = await post(url, headers: _writeHeaders);
+      response = await sendUnstreamed('POST', url, _writeHeaders);
     }
 
     if (_invalid(response)) {
@@ -158,9 +166,6 @@ abstract class BaseAngelClient extends Angel {
     }
 
     try {
-      //var v = json.decode(response.body);
-      _log.info(response.headers);
-
       var v = jsonDecode(response.body);
 
       if (v is! Map || !v.containsKey('data') || !v.containsKey('token')) {
@@ -170,6 +175,7 @@ abstract class BaseAngelClient extends Angel {
       }
 
       var r = AngelAuthResult.fromMap(v);
+      signedIn(r);
       if (!_onAuthenticated.isClosed) _onAuthenticated.add(r);
       return r;
     } on AngelHttpException {
@@ -179,6 +185,13 @@ abstract class BaseAngelClient extends Angel {
       throw failure(response, error: e, stack: st);
     }
   }
+
+  /// Called with the [result] of each sign-in, before [onAuthenticated] gets it.
+  ///
+  /// The `Rest` clients keep its token as their [authToken]. By default, this
+  /// does nothing.
+  @protected
+  void signedIn(AngelAuthResult result) {}
 
   @override
   Future<void> close() async {
@@ -253,16 +266,29 @@ abstract class BaseAngelClient extends Angel {
     return s;
   }
 
+  /// The URL of [url] on the host of the [baseUrl], unless it has its own.
+  ///
+  /// It is under the path of the [baseUrl], unless it starts with a slash. The
+  /// query of the [baseUrl] is kept.
   Uri _join(dynamic url) {
     var u = url is Uri ? url : Uri.parse(url.toString());
     if (u.hasScheme || u.hasAuthority) return u;
-    return u.replace(path: _p.join(baseUrl.path, u.path));
+    var query = [baseUrl.query, u.query].where((q) => q.isNotEmpty).join('&');
+    return baseUrl.replace(
+      path: _p.join(baseUrl.path, u.path),
+      query: query.isEmpty ? null : query,
+    );
   }
 
-  //@override
-  //Future<Response> delete(url, {Map<String, String> headers}) async {
-  //  return sendUnstreamed('DELETE', _join(url), headers);
-  //}
+  @override
+  Future<Response> delete(
+    url, {
+    body,
+    Map<String, String>? headers,
+    Encoding? encoding,
+  }) async {
+    return sendUnstreamed('DELETE', _join(url), headers, body, encoding);
+  }
 
   @override
   Future<Response> get(url, {Map<String, String>? headers}) async {

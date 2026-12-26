@@ -18,6 +18,11 @@
 * **Shutdown:** `AngelShelf.close` waits for the requests in progress, up to `closeTimeout`, before the shutdown hooks run. Close the shelf server first, as the driver cannot stop it from sending more
 * **HTTP/1.0:** With `AngelShelf`, a response that is not streamed has a `Content-Length`, so that HTTP/1.0 clients get it, as some reverse proxies are. They got no answer
 * **Missing `Host`:** With `AngelShelf`, `req.hostname` is the host of the request's URL if there is no `Host` header. It failed with a `500`
+* **Sessions:** `req.session` works with `AngelShelf`, as with the other drivers: it was `null`. Sessions are kept in memory, and discarded once they are unused for the `sessionTimeout`, of 20 minutes by default
+* **`req.uri`:** With `AngelShelf`, its path starts with a slash, as with the other drivers, so that patterns such as `^/api` match it
+* **Cookies of a request:** With `embedShelf`, a handler gets the cookies of an HTTP/2 request, which were left out, and those of several `Cookie` headers separated by `;`, not `,`
+* **Parsed bodies:** A shelf handler can read a JSON or form body that an Angel handler has parsed, with the changes that it made, both with `embedShelf` and after `AngelShelf.middleware`. It was a `500`. A parsed upload still fails, with a message that tells why
+* **Live streams:** `embedShelf` follows `shelf.io.buffer_output`, so that a handler can send each part of a stream at once, as of server-sent events. With `AngelShelf`, set it in `res.properties['shelf_context']`
 * **Dependencies:** Requires `angel3_framework` 10.6.0
 
 ## 10.1.1

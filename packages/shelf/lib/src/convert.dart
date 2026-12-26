@@ -6,6 +6,7 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:stream_channel/stream_channel.dart';
 
 import 'hijack.dart';
+import 'parsed_body.dart';
 import 'raw_cookie.dart';
 import 'shelf_response.dart';
 
@@ -24,8 +25,8 @@ import 'shelf_response.dart';
 /// Throws a 400 [AngelHttpException] if the `Host` header is not one, or the
 /// path or the query cannot be decoded.
 ///
-/// If you want to read the request body, you *must* set `keepRawRequestBuffers` to `true`
-/// on your application instance.
+/// If a handler has parsed the body, a JSON or form body is written again of the
+/// parsed data. One of `multipart/form-data` fails once it is read.
 Future<shelf.Request> convertRequest(
   RequestContext req,
   ResponseContext res, {
@@ -35,14 +36,26 @@ Future<shelf.Request> convertRequest(
   var app = req.app;
   var headers = <String, String>{};
   req.headers!.forEach((k, v) {
-    headers[k] = v.join(',');
+    headers[k] = v.join(k.toLowerCase() == 'cookie' ? '; ' : ',');
   });
+  // Over HTTP/2, the headers are without them.
+  if (!headers.containsKey('cookie') && req.cookies.isNotEmpty) {
+    headers['cookie'] = [
+      for (var Cookie(:name, :value) in req.cookies) '$name=$value',
+    ].join('; ');
+  }
 
   headers.remove(HttpHeaders.transferEncodingHeader);
 
   var requestedUri = _requestedUriOf(req);
-  // Once only: a shelf request gives its body once.
-  var body = req.body;
+  var (body, bodyHeaders) = bodyOf(req);
+  bodyHeaders.forEach((name, value) {
+    if (value == null) {
+      headers.remove(name);
+    } else {
+      headers[name] = value;
+    }
+  });
 
   var hijacked = Completer<void>();
   // For a handler that is not waiting for it, as one of its own adapter.
@@ -114,11 +127,12 @@ Future<shelf.Request> convertRequest(
         // There is no connection to hand over: the channel writes the response
         // body, and the response is done once it is closed.
         var response = StreamController<List<int>>();
-        var incoming = req.hasParsedBody ? null : body;
-        run(StreamChannel(incoming ?? const Stream.empty(), response.sink), (
-          e,
-          st,
-        ) {
+        var incoming = switch (body) {
+          Stream<List<int>> stream => stream,
+          List<int> bytes => Stream.value(bytes),
+          _ => const Stream<List<int>>.empty(),
+        };
+        run(StreamChannel(incoming, response.sink), (e, st) {
           // Once the handler has closed it, the response is complete.
           if (response.isClosed) return logFailure(e, st);
           // The driver logs it.
@@ -208,5 +222,12 @@ Future mergeShelfResponse(
   angelResponse.statusCode = shelfResponse.statusCode;
   angelResponse.properties['shelf_context'] = shelfResponse.context;
   angelResponse.properties['shelf_response'] = shelfResponse;
+  // As shelf_io does: each part of the body is sent at once, if it is `false`.
+  // Over an AngelShelf, shelf gets it with the context.
+  if (shelfResponse.context['shelf.io.buffer_output'] case bool buffers) {
+    if (angelResponse.rawResponse case HttpResponse raw) {
+      raw.bufferOutput = buffers;
+    }
+  }
   return shelfResponse.read().cast<List<int>>().pipe(angelResponse);
 }

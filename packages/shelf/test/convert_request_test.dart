@@ -1,6 +1,7 @@
 @Timeout(Duration(seconds: 20))
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -12,6 +13,7 @@ import 'package:angel3_shelf/angel3_shelf.dart';
 import 'package:http2/transport.dart' as http2;
 import 'package:logging/logging.dart';
 import 'package:shelf/shelf.dart' as shelf;
+import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:test/test.dart';
 
 /// The requests that `embedShelf` makes.
@@ -130,6 +132,88 @@ void main() {
     });
   });
 
+  test('have the cookies of several headers', () async {
+    app.get('/', embedShelf((rq) => shelf.Response.ok(rq.headers['cookie'])));
+    expect(
+      await send('GET / HTTP/1.0\r\nHost: a.b\r\nCookie: a=1\r\nCookie: b=2'),
+      (200, 'a=1; b=2'),
+    );
+  });
+
+  group('of a parsed body', () {
+    Future<(int, String)> post(
+      String type,
+      String body, {
+      void Function(RequestContext req)? change,
+    }) {
+      app
+          .chain([
+            (req, res) async {
+              await req.parseBody();
+              change?.call(req);
+              return true;
+            },
+          ])
+          .post(
+            '/',
+            embedShelf(
+              (rq) async => shelf.Response.ok(
+                '${rq.contentLength} ${rq.headers['content-type']} '
+                '${await rq.readAsString()}',
+              ),
+            ),
+          );
+      return send(
+        'POST / HTTP/1.0\r\nHost: a.b\r\nContent-Type: $type\r\n'
+        'Content-Length: ${utf8.encode(body).length}\r\n\r\n$body',
+      );
+    }
+
+    test('have it as JSON, with changes', () async {
+      expect(
+        await post(
+          'application/json',
+          '{"a": "é", "b": 1}',
+          change: (req) => req.bodyAsMap.remove('b'),
+        ),
+        (200, '10 application/json {"a":"é"}'),
+      );
+    });
+
+    test('have it in UTF-8', () async {
+      var (status, body) = await post('application/json; charset=ascii', '[1]');
+      expect((status, body), (200, '3 application/json; charset=utf-8 [1]'));
+    });
+
+    test('have it as a form, with changes', () async {
+      expect(
+        await post(
+          'application/x-www-form-urlencoded',
+          'a=1&a=2&b=x+y%26&c=3&d=4',
+          change: (req) => req.bodyAsMap
+            ..['c'] = 'new'
+            ..remove('d'),
+        ),
+        (200, '22 application/x-www-form-urlencoded a=1&a=2&b=x+y%26&c=new'),
+      );
+    });
+
+    test('that parseBody does not read, have it', () async {
+      expect(await post('text/plain', 'text'), (200, '4 text/plain text'));
+    });
+
+    test('fail once they read an upload', () async {
+      Object? error;
+      app.logger.onRecord.listen((r) => error ??= r.error);
+      var (status, _) = await post(
+        'multipart/form-data; boundary=x',
+        '--x\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--x--\r\n',
+      );
+      expect(status, 500);
+      expect('$error', contains('multipart/form-data'));
+    });
+  });
+
   group('over HTTP/2', () {
     /// The status and body of a `POST` of `abc` to [path], and whether its
     /// stream was reset.
@@ -151,6 +235,8 @@ void main() {
         http2.Header.ascii(':path', path),
         http2.Header.ascii(':scheme', 'https'),
         http2.Header.ascii(':authority', 'a.b'),
+        http2.Header.ascii('cookie', 'a=1'),
+        http2.Header.ascii('cookie', 'b=2'),
       ])..sendData(utf8.encode('abc'), endStream: true);
       String? status;
       var body = StringBuffer();
@@ -177,6 +263,14 @@ void main() {
     test('are answered', () async {
       app.post('/q', embedShelf(echo));
       expect(await post('/q?a=1'), ('200', 'https://a.b/q?a=1 / q?a=1', false));
+    });
+
+    test('have the cookies', () async {
+      app.post(
+        '/',
+        embedShelf((rq) => shelf.Response.ok(rq.headers['cookie'])),
+      );
+      expect(await post('/'), ('200', 'a=1; b=2', false));
     });
 
     test('can be hijacked, to read and write the body', () async {
@@ -211,4 +305,48 @@ void main() {
     );
     expect(await send('GET / HTTP/1.0\r\nHost: a.b'), (200, 'ab'));
   });
+
+  for (var isShelf in [false, true]) {
+    test('are answered with a live stream'
+        '${isShelf ? ' over AngelShelf' : ''}', () async {
+      var controller = StreamController<List<int>>();
+      app.get(
+        '/',
+        embedShelf(
+          (rq) => shelf.Response.ok(
+            controller.stream,
+            context: {'shelf.io.buffer_output': false},
+          ),
+        ),
+      );
+      int port;
+      if (isShelf) {
+        var server = await shelf_io.serve(
+          AngelShelf(app).handler,
+          '127.0.0.1',
+          0,
+        );
+        addTearDown(() => server.close(force: true));
+        port = server.port;
+      } else {
+        var driver = AngelHttp(app);
+        await driver.startServer('127.0.0.1', 0);
+        addTearDown(driver.close);
+        port = driver.server!.port;
+      }
+      var client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      // The headers are sent with the first part.
+      controller.add(utf8.encode('one'));
+      var rs = await (await client.get('127.0.0.1', port, '/')).close();
+      var parts = StreamIterator(utf8.decoder.bind(rs));
+      for (var part in ['one', 'two']) {
+        if (part != 'one') controller.add(utf8.encode(part));
+        await parts.moveNext().timeout(const Duration(seconds: 5));
+        expect(parts.current, part);
+      }
+      await controller.close();
+      expect(await parts.moveNext(), isFalse);
+    });
+  }
 }

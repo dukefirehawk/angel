@@ -74,6 +74,8 @@ To mount a handler under a path, pass `handlerPath`. Its `request.url` is then t
 app.get('/files/*', embedShelf(filesHandler, handlerPath: '/files/'));
 ```
 
+If an Angel handler has parsed a JSON or form body, the shelf handler gets it written again, with any changes that handler made to `req.bodyAsMap`. An upload (`multipart/form-data`) can't be read again: don't parse it before the shelf handler. The same goes for the next handler of `angelShelf.middleware`.
+
 The scheme of `request.requestedUri` is the one the client used. Over HTTP/1, as with `shelf_io`, an `X-Forwarded-Proto` header decides it. Clients can send that header too, so have your proxy set or remove it if your handlers rely on the scheme.
 
 ### Communicating with Angel with embedShelf
@@ -121,6 +123,17 @@ await angelShelf.close();
 ```
 
 HTTP/1.0 clients, as some reverse proxies are, can't get a streamed response through `shelf_io`, unless it has a `Content-Length`. Other responses have one.
+
+`req.session` creates a session when it is first read, and the client gets its id in a `DARTSESSID` cookie. Read it before you stream the response. Sessions are in the memory of the isolate, so they end with it, and other isolates don't have them. One that is unused for 20 minutes is discarded: pass a `sessionTimeout` to `AngelShelf` to change that.
+
+By default, `shelf_io` holds the parts of a streamed response back until its buffer is full. To send each at once, as for server-sent events, give the response a shelf context:
+
+```dart
+app.get('/events', (req, res) async {
+  res.properties['shelf_context'] = {'shelf.io.buffer_output': false};
+  await res.addStream(events);
+});
+```
 
 The app's `responseFinalizers` run before shelf gets the response. They can change its status, headers and cookies, but not its body: `res.buffer` is `null`, because `useBuffer` has no effect here. They don't run for a request that no route answers.
 

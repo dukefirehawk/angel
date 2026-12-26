@@ -4,7 +4,11 @@ import 'dart:io';
 import 'package:angel3_container/angel3_container.dart';
 import 'package:angel3_framework/angel3_framework.dart';
 import 'package:angel3_mock_request/angel3_mock_request.dart';
+import 'package:meta/meta.dart';
 import 'package:shelf/shelf.dart' as shelf;
+
+import 'parsed_body.dart';
+import 'shelf_session.dart';
 
 class ShelfRequestContext extends RequestContext {
   final Angel angelApp;
@@ -66,7 +70,24 @@ class ShelfRequestContext extends RequestContext {
   }
 
   @override
-  Stream<List<int>> get body => rawRequest.read();
+  late final Stream<List<int>> body = _readBody();
+
+  bool _hasReadBody = false;
+
+  // Which a shelf request gives only once.
+  Stream<List<int>> _readBody() {
+    _hasReadBody = true;
+    return rawRequest.read();
+  }
+
+  /// [request], which this was made of, for the next shelf handler, with its
+  /// body, also if a handler of Angel has read or parsed it.
+  @internal
+  shelf.Request forNextHandler(shelf.Request request) {
+    if (!_hasReadBody) return request;
+    var (body, headers) = bodyOf(this);
+    return request.change(body: body, headers: headers);
+  }
 
   @override
   List<Cookie> get cookies {
@@ -137,12 +158,76 @@ class ShelfRequestContext extends RequestContext {
 
   static final Expando<bool> _isWarned = Expando('isWarned');
 
+  /// The user's session, created once it is first read, if the client did not
+  /// send the id of one.
+  ///
+  /// The client gets its id in a `DARTSESSID` cookie: read this before the
+  /// response is streamed, or the session is lost.
+  ///
+  /// In an app that [embedShelf] serves, it is that of the outer request. It is
+  /// `null` if this was not made by an `AngelShelf`.
   @override
-  // TODO: implement session
-  HttpSession? get session => null;
+  HttpSession? get session {
+    if (rawRequest.context['angel3_shelf.request'] case RequestContext outer) {
+      return outer.session;
+    }
+    var sessions = _sessions;
+    if (sessions == null) return null;
+    if (_session case var session? when !session.isDestroyed) return session;
 
+    var id = cookies
+        .where((cookie) => cookie.name == ShelfSessions.cookieName)
+        .firstOrNull
+        ?.value;
+    if (id == null) return _session = _createSession(sessions);
+    return _session = sessions.find(id) ?? _createSession(sessions);
+  }
+
+  ShelfSession _createSession(ShelfSessions sessions) {
+    var isSent = _isResponseSent();
+    if (isSent) {
+      angelApp.logger.warning(
+        'A session was created after the response headers were sent, so the '
+        'client will not get its DARTSESSID cookie. Read req.session before '
+        'streaming the response body.',
+      );
+    }
+    return sessions.create(store: !isSent);
+  }
+
+  ShelfSessions? _sessions;
+  ShelfSession? _session;
+  bool Function() _isResponseSent = () => false;
+
+  /// Has [session] be one of [sessions], unless [isResponseSent].
+  @internal
+  void useSessions(ShelfSessions sessions, bool Function() isResponseSent) {
+    _sessions = sessions;
+    _isResponseSent = isResponseSent;
+  }
+
+  /// The cookie of the [session], if it was read.
+  @internal
+  Cookie? get sessionCookie => switch (_session) {
+    var session? when !session.isDestroyed => session.cookie(
+      secure: rawRequest.requestedUri.scheme == 'https',
+    ),
+    _ => null,
+  };
+
+  /// Discards a session that was created for this request, whose client does not
+  /// get its cookie.
+  @internal
+  void discardNewSession() {
+    if (_session case var session? when session.isNew) session.destroy();
+  }
+
+  /// The URL that is requested, without a host. As with the other drivers, its
+  /// path starts with a slash.
   @override
-  Uri get uri => rawRequest.url;
+  late final Uri uri = rawRequest.url.replace(
+    path: '/${rawRequest.url.path.replaceFirst(RegExp('^/+'), '')}',
+  );
 }
 
 /// Checks [request]'s message framing headers, as RFC 9112 §6 asks of a

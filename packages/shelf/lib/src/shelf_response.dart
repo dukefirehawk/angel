@@ -167,16 +167,21 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
       ..add(bytes.sublist(0, keep));
   }
 
-  shelf.Response get shelfResponse {
-    if (_failed) {
-      return shelf.Response.internalServerError(
+  static shelf.Response _internalServerError() =>
+      shelf.Response.internalServerError(
         body: '500 Internal Server Error',
         headers: {
           'content-type': 'text/plain; charset=utf-8',
           'cache-control': 'no-store',
         },
       );
-    }
+
+  /// The response for shelf, with the `shelf_context` of [properties], if any, as
+  /// its context.
+  ///
+  /// It is a `500` if shelf refuses it, as of an invalid status code.
+  shelf.Response get shelfResponse {
+    if (_failed) return _internalServerError();
     _startStreaming();
     if (!_isHandedOver) {
       _isHandedOver = true;
@@ -192,19 +197,34 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
         .where((key) => key.toLowerCase() == 'set-cookie')
         .firstOrNull;
     // Each of its own header, and once, if the app set the header itself.
+    var sessionCookie = _correspondingRequest?.sessionCookie;
     var setCookies = {
       ?headers[cookieHeader],
       for (var cookie in cookies) cookie.toString(),
+      if (sessionCookie != null &&
+          !cookies.any((cookie) => cookie.name == sessionCookie.name))
+        sessionCookie.toString(),
     };
-    return shelf.Response(
-      statusCode,
-      body: _body.stream,
-      headers: {
-        for (var MapEntry(:key, :value) in headers.entries)
-          if (key != cookieHeader) key: value,
-        if (setCookies.isNotEmpty) 'set-cookie': [...setCookies],
-      },
-    );
+    try {
+      return shelf.Response(
+        statusCode,
+        body: _body.stream,
+        headers: {
+          for (var MapEntry(:key, :value) in headers.entries)
+            if (key != cookieHeader) key: value,
+          if (setCookies.isNotEmpty) 'set-cookie': [...setCookies],
+        },
+        context: switch (properties['shelf_context']) {
+          Map<String, Object> context => context,
+          _ => null,
+        },
+      );
+    } on ArgumentError catch (e, st) {
+      angelApp.logger.severe('Shelf refused the response', e, st);
+      _failed = true;
+      _failBody(e, st);
+      return _internalServerError();
+    }
   }
 
   /// Sends the length of a body that is complete, which spares it the chunked

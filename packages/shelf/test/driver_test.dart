@@ -84,6 +84,151 @@ void main() {
     });
   });
 
+  group('middleware gives the next handler the body', () {
+    Future<String> post(String type, String body) => read(
+      AngelShelf(app).middleware(
+        (rq) async => shelf.Response.ok('next ${await rq.readAsString()}'),
+      )(
+        shelf.Request(
+          'POST',
+          Uri.parse('http://localhost/'),
+          headers: {'content-type': type},
+          body: body,
+        ),
+      ),
+    );
+
+    test('that a handler parsed', () async {
+      app.fallback((req, res) async {
+        await req.parseBody();
+        req.bodyAsMap['b'] = '2';
+        return true;
+      });
+      expect(await post('application/json', '{"a":1}'), 'next {"a":1,"b":"2"}');
+      expect(
+        await post('application/x-www-form-urlencoded', 'a=1'),
+        'next a=1&b=2',
+      );
+      expect(await post('text/plain', 'text'), 'next text');
+    });
+
+    test('that no handler read', () async {
+      expect(await post('application/json', '{"a": 1}'), 'next {"a": 1}');
+    });
+  });
+
+  group('an invalid status code is a 500', () {
+    for (var (name, handler) in <(String, RequestHandler)>[
+      ('of writes', (req, res) => res.write('x')),
+      ('of a stream', (req, res) => res.addStream(Stream.value([1]))),
+    ]) {
+      test(name, () async {
+        app.get('/', (req, res) {
+          res.statusCode = 0;
+          return handler(req, res);
+        });
+        var rs = await Future.value(AngelShelf(app).handler(get('/')))
+            .timeout(const Duration(seconds: 5));
+        expect(rs.statusCode, 500);
+        expect(await read(rs), '500 Internal Server Error');
+      });
+    }
+  });
+
+  test('the path of req.uri starts with a slash', () async {
+    app.fallback((req, res) => res.write('${req.uri}'));
+    var driver = AngelShelf(app);
+    for (var (path, uri) in [
+      ('/a/b?q=1', '/a/b?q=1'),
+      ('/a%20b/', '/a%20b/'),
+      ('/', '/'),
+      ('//a', '/a'),
+    ]) {
+      expect(await read(driver.handler(get(path))), uri);
+    }
+  });
+
+  group('session', () {
+    late AngelShelf driver;
+
+    setUp(() {
+      app.get('/set', (req, res) {
+        req.session!['a'] = 1;
+        return 'new: ${req.session!.isNew}';
+      });
+      app.get('/get', (req, res) => {'a': req.session!['a']});
+      app.get('/destroy', (req, res) => req.session!.destroy());
+      app.get('/none', (req, res) => 'none');
+      driver = AngelShelf(app);
+    });
+
+    Future<(String body, String? cookie)> visit(
+      String path, [
+      String? cookie,
+      String scheme = 'http',
+    ]) async {
+      var rs = await driver.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('$scheme://localhost$path'),
+          headers: {'cookie': ?cookie},
+        ),
+      );
+      return (await read(rs), rs.headers['set-cookie']);
+    }
+
+    test('is that of the cookie', () async {
+      var (body, cookie) = await visit('/set');
+      expect(body, '"new: true"');
+      expect(cookie, matches(r'^DARTSESSID=[0-9a-f]{32}; Path=/; HttpOnly$'));
+      var id = cookie!.split(';').first;
+      expect((await visit('/get', id)).$1, '{"a":1}');
+      expect((await visit('/set', id)).$1, '"new: false"');
+      expect((await visit('/get')).$1, '{"a":null}');
+    });
+
+    test('has a secure cookie over HTTPS', () async {
+      expect((await visit('/set', null, 'https')).$2, contains('Secure'));
+    });
+
+    test('is not made for a request that does not read it', () async {
+      expect(await visit('/none'), ('"none"', null));
+    });
+
+    test('never has the id of an unknown cookie', () async {
+      var (_, cookie) = await visit('/set', 'DARTSESSID=chosen');
+      expect(cookie, isNot(contains('chosen')));
+    });
+
+    test('ends once it is destroyed', () async {
+      var id = (await visit('/set')).$2!.split(';').first;
+      expect((await visit('/destroy', id)).$2, isNull);
+      expect((await visit('/get', id)).$1, '{"a":null}');
+    });
+
+    test('ends after the timeout', () async {
+      driver = AngelShelf(
+        app,
+        sessionTimeout: const Duration(milliseconds: 100),
+      );
+      var id = (await visit('/set')).$2!.split(';').first;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect((await visit('/get', id)).$1, '{"a":null}');
+    });
+
+    test('that is created after the response was sent is warned of', () async {
+      var warnings = <String>[];
+      app.logger.onRecord.listen((r) => warnings.add(r.message));
+      app.get('/late', (req, res) async {
+        await res.addStream(Stream.value(utf8.encode('x')));
+        req.session!['a'] = 1;
+      });
+      expect(await visit('/late'), ('x', null));
+      await pumpEventQueue();
+      expect(warnings, contains(contains('DARTSESSID')));
+    });
+  });
+
   group('close', () {
     late List<String> events;
     late Completer<void> arrived;
@@ -197,6 +342,27 @@ void main() {
         expect(headers, isNot(contains('content-length')), reason: line);
         if (line != 'HEAD /head') expect(body, isEmpty);
       }
+    });
+
+    test('a stream is sent as it comes, if the context asks for it', () async {
+      var parts = StreamController<List<int>>();
+      app.get('/', (req, res) {
+        res.properties['shelf_context'] = {'shelf.io.buffer_output': false};
+        return res.addStream(parts.stream);
+      });
+      await serve();
+      parts.add(utf8.encode('one'));
+      var client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      var rs = await (await client.get('127.0.0.1', server.port, '/')).close();
+      var body = StreamIterator(utf8.decoder.bind(rs));
+      await body.moveNext().timeout(const Duration(seconds: 5));
+      expect(body.current, 'one');
+      parts.add(utf8.encode('two'));
+      await body.moveNext().timeout(const Duration(seconds: 5));
+      expect(body.current, 'two');
+      await parts.close();
+      expect(await body.moveNext(), isFalse);
     });
 
     test('a request without a Host header has a hostname', () async {

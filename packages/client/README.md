@@ -13,7 +13,7 @@ In your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  angel3_client: ^10.1.0
+  angel3_client: ^10.1.1
 ```
 
 ## Usage
@@ -38,6 +38,16 @@ foo() async {
   print(todos?.length);
 }
 ```
+
+The paths of `service`, `authEndpoint` and the URLs of `get`, `post` and the other methods are relative to the base URL. One that starts with a slash is of the root of its host:
+
+```dart
+var app = Rest('http://localhost:3000/api');
+app.service('todos'); // http://localhost:3000/api/todos
+app.service('/todos'); // http://localhost:3000/todos
+```
+
+The default `authEndpoint` is `/auth`. If your server's is under the path of the base URL, pass `authEndpoint: 'auth'` to `authenticate`.
 
 To work with your own classes instead of Maps, pass a `deserializer`. With `angel3_serialize`, you can use the same model class on the client and the server.
 
@@ -75,6 +85,8 @@ var auth = await app.authenticate(
 print(auth.token);
 print(auth.data); // User object
 ```
+
+The client keeps the token as its `authToken`, and sends it with later requests, until you call `logout`.
 
 Revive an existing jwt:
 

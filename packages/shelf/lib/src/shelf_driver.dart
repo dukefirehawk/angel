@@ -7,6 +7,7 @@ import 'package:shelf/shelf.dart';
 
 import 'shelf_request.dart';
 import 'shelf_response.dart';
+import 'shelf_session.dart';
 
 Future<Stream<Request>> process(dynamic param1, int param2) {
   return Future.value(Stream.empty());
@@ -25,9 +26,19 @@ class AngelShelf
 
   final FutureOr<shelf.Response> Function()? notFound;
 
-  AngelShelf(Angel app, {FutureOr<shelf.Response> Function()? notFound})
-    : notFound = notFound ?? (() => shelf.Response.notFound('Not Found')),
-      super(app, process, useZone: false) {
+  /// The sessions of the clients.
+  final ShelfSessions _sessions;
+
+  /// How long a session may go unused before it is discarded.
+  Duration get sessionTimeout => _sessions.timeout;
+
+  AngelShelf(
+    Angel app, {
+    FutureOr<shelf.Response> Function()? notFound,
+    Duration sessionTimeout = const Duration(minutes: 20),
+  }) : _sessions = ShelfSessions(sessionTimeout),
+       notFound = notFound ?? (() => shelf.Response.notFound('Not Found')),
+       super(app, process, useZone: false) {
     // For an app that is optimized before the first request.
     _addPassOn();
   }
@@ -123,7 +134,12 @@ class AngelShelf
   /// already when one streams its body, as it then waits for shelf to read it.
   /// `null` if none answered. Fails with a [shelf.HijackException], for the
   /// shelf adapter, if one hijacked the request.
-  Future<shelf.Response?> _respond(shelf.Request request) {
+  ///
+  /// [onUnanswered] gets the request then, unless it could not be made.
+  Future<shelf.Response?> _respond(
+    shelf.Request request, {
+    void Function(ShelfRequestContext req)? onUnanswered,
+  }) {
     _addPassOn();
     var response = ShelfResponseContext(app);
     var answer = Completer<shelf.Response?>();
@@ -138,6 +154,12 @@ class AngelShelf
             if (response.isHijacked) {
               answer.completeError(const shelf.HijackException());
               return;
+            }
+            if (result is! shelf.Response && response.isOpen) {
+              if (response.correspondingRequest case var req?) {
+                req.discardNewSession();
+                onUnanswered?.call(req);
+              }
             }
             answer.complete(
               result is shelf.Response
@@ -179,7 +201,12 @@ class AngelShelf
         return _rejectFraming(e, st, request);
       }
       // The checked request, so the inner handler can read its length.
-      return await _respond(checked) ?? await handler(checked);
+      var next = checked;
+      var response = await _respond(
+        checked,
+        onUnanswered: (req) => next = req.forNextHandler(checked),
+      );
+      return response ?? await handler(next);
     };
   }
 
@@ -239,7 +266,7 @@ class AngelShelf
       app.container.createChild(),
       request,
       path,
-    );
+    )..useSessions(_sessions, () => response?.headersSent ?? false);
     return Future.value(rq);
   }
 
