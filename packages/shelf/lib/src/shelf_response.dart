@@ -10,7 +10,13 @@ import 'shelf_request.dart';
 class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   final Angel angelApp;
 
-  final StreamController<List<int>> _ctrl = StreamController();
+  /// The body, once it is handed to shelf, or a stream is added to it.
+  StreamController<List<int>> _ctrl = StreamController();
+
+  /// What was written before that, which [discardUnsent] can drop.
+  final List<List<int>> _written = [];
+  bool _isStreaming = false;
+
   bool _isOpen = true;
   bool _isDetached = false;
   final bool _wasClosedByHandler = false;
@@ -49,8 +55,40 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
     if (_ctrl.isClosed) return;
     _failed = true;
     _isOpen = false;
-    // Cancels a stream being added, which would otherwise wait for a listener.
-    _ctrl.stream.listen((_) {}, onError: (_) {}).cancel().ignore();
+    _cancelBody();
+  }
+
+  /// Cancels a stream being added, which would otherwise wait for a listener.
+  void _cancelBody() =>
+      _ctrl.stream.listen((_) {}, onError: (_) {}).cancel().ignore();
+
+  /// Moves what was written to the body: what comes after goes there directly.
+  void _startStreaming() {
+    if (_isStreaming) return;
+    _isStreaming = true;
+    _written.forEach(_ctrl.add);
+  }
+
+  @override
+  int get unsentLength =>
+      _written.fold(0, (length, data) => length + data.length);
+
+  /// Drops what was written, but for the first [keep] bytes, and any stream
+  /// that was added: shelf gets the body once the handlers are done.
+  @override
+  void discardUnsent({int keep = 0}) {
+    RangeError.checkNotNegative(keep, 'keep');
+    if (!isOpen || _ctrl.isClosed) return;
+    if (_isStreaming) {
+      _cancelBody();
+      _ctrl = StreamController();
+      _isStreaming = false;
+    }
+    if (unsentLength <= keep) return;
+    var bytes = [for (var data in _written) ...data];
+    _written
+      ..clear()
+      ..add(bytes.sublist(0, keep));
   }
 
   shelf.Response get shelfResponse {
@@ -63,6 +101,7 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
         },
       );
     }
+    _startStreaming();
     return shelf.Response(statusCode, body: _ctrl.stream, headers: headers);
   }
 
@@ -71,6 +110,7 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
     if (!_handlersAreDone) {
       _isOpen = false;
     }
+    if (!_ctrl.isClosed) _startStreaming();
     _ctrl.close();
     return super.close();
   }
@@ -116,6 +156,7 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
       }
     }
 
+    _startStreaming();
     return _ctrl.addStream(output);
   }
 
@@ -144,7 +185,11 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
         }
       }
 
-      _ctrl.add(data);
+      if (_isStreaming) {
+        _ctrl.add(data);
+      } else {
+        _written.add(data);
+      }
     }
   }
 

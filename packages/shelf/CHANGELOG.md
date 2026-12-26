@@ -1,5 +1,12 @@
 # Change Log
 
+## 10.1.2
+
+### Fixes in 10.1.2
+
+* **Security:** If a `callback` of `angel3_auth` 10.4.0 writes the JWT of a login, then refuses the login by throwing, the client no longer gets that text. The answer had the error, but also a JWT that worked. For this, `ShelfResponseContext` supports `discardUnsent` and `unsentLength`
+* **Dependencies:** Requires `angel3_framework` 10.6.0
+
 ## 10.1.1
 
 ### Fixes in 10.1.1

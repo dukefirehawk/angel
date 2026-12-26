@@ -143,6 +143,7 @@ These changes are in this repository, but not on pub.dev yet. `angel3_auth` 10.4
 * `angel3_auth` 10.4.0: `OPTIONS` requests no longer pass the login and role checks, except that CORS preflights are answered, and `logout` leaves the request without a user
 * `angel3_container` 10.3.0: the singletons and factories of a container can be replaced
 * `angel3_framework` 10.6.0: a multipart body with a part that is not `form-data`, or has no `name`, is a 400. `angel3_auth` 10.4.0 requires it
+* `angel3_shelf` 10.1.2: the JWT of a login that a callback refuses is not sent
 * `angel3_websocket` 10.2.1: a socket is closed when the JWT it is signed in with now expires, and can sign in again after a logout
 
 ### What is in the pipeline?

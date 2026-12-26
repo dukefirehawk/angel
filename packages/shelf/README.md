@@ -22,7 +22,7 @@ Add the package to your `pubspec.yaml`, and run `dart pub get`:
 
 ```yaml
 dependencies:
-  angel3_shelf: ^10.1.1
+  angel3_shelf: ^10.1.2
 ```
 
 ## Usage
