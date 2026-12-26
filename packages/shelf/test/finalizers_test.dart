@@ -154,6 +154,21 @@ void main() {
     }
   }
 
+  for (var isMiddleware in [false, true]) {
+    test('leave the answer to a handler that continues after it'
+        '${isMiddleware ? ', as a middleware' : ''}', () async {
+      addFinalizer(slow);
+      app.get('/', (req, res) {
+        res
+          ..write('text')
+          ..close();
+        return true;
+      });
+      var (rs, body) = await get(isMiddleware: isMiddleware);
+      expect((rs.statusCode, body, runs), (200, 'text', 1));
+    });
+  }
+
   test('do not run for a detached response', () async {
     addFinalizer();
     app.get('/', (req, res) async {

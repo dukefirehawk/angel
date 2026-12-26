@@ -128,24 +128,189 @@ void main() {
   });
 
   test(
-    'a cookie of an embedded handler that cannot be read is no error',
+    'cookies of an embedded handler are sent as they were written',
     () async {
-      var res = ShelfResponseContext(app);
-      unawaited(
-        mergeShelfResponse(
-          shelf.Response.ok(
-            'ok',
-            headers: {
-              'set-cookie': ['a=1', 'b="x y"; Path=/'],
-            },
-          ),
-          res,
-        ),
+      const written = [
+        'a=1; Secure; Partitioned; Priority=High',
+        // Which dart:io cannot read.
+        'b="x y"; Path=/',
+        'c; path=/',
+        'd=4; HttpOnly',
+      ];
+      Future<List<String>?> sent(
+        RequestHandler handler, {
+        bool isChanged = false,
+      }) async {
+        var outer = Angel(logger: Logger.detached('outer'))..fallback(handler);
+        if (isChanged) {
+          outer.responseFinalizers.add((req, res) {
+            for (var cookie in res.cookies) {
+              cookie.secure = true;
+            }
+          });
+        }
+        var http = AngelHttp(outer);
+        await http.startServer('127.0.0.1', 0);
+        addTearDown(http.close);
+        var rs = await (await client.getUrl(http.uri)).close();
+        expect(await read(rs), 'ok');
+        return rs.headers['set-cookie'];
+      }
+
+      var handler = embedShelf(
+        (rq) => shelf.Response.ok('ok', headers: {'set-cookie': written}),
       );
-      expect(res.cookies, isEmpty);
-      expect(res.headers['set-cookie'], contains('a=1'));
+      expect(await sent(handler), written);
+      expect(await sent(handler, isChanged: true), [
+        ...written.take(3),
+        'd=4; Secure; HttpOnly',
+      ]);
+
+      // One with an AngelShelf inside another app.
+      app.get('/', (req, res) {
+        res.cookies
+          ..add(Cookie('a', '1'))
+          ..add(Cookie('b', '2'));
+        res.write('ok');
+      });
+      expect(await sent(embedShelf(started().handler)), [
+        'a=1; HttpOnly',
+        'b=2; HttpOnly',
+      ]);
     },
   );
+
+  group('the address of the client', () {
+    late List<String> warnings;
+
+    setUp(() {
+      warnings = [];
+      app.logger.onRecord
+          .where((record) => record.level == Level.WARNING)
+          .listen((record) => warnings.add(record.message));
+      app.get('/', (req, res) => req.ip);
+    });
+
+    Future<String> ip(Map<String, Object> context) async =>
+        (await started().handler(
+          shelf.Request(
+            'GET',
+            Uri.parse('http://localhost/'),
+            context: context,
+          ),
+        )).readAsString();
+
+    test('is the one that shelf_io gives', () async {
+      for (var address in ['192.0.2.7', '2001:db8::7']) {
+        expect(
+          await ip({'shelf.io.connection_info': _Info(address)}),
+          '"$address"',
+        );
+      }
+      expect(await read(await open('/')), '"127.0.0.1"');
+      expect(warnings, isEmpty);
+    });
+
+    test('is that of the request it is embedded in', () async {
+      var outer = ShelfRequestContext(
+        app,
+        app.container.createChild(),
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost/'),
+          context: {'shelf.io.connection_info': _Info('192.0.2.7')},
+        ),
+        '/',
+      );
+      expect(await ip({'angel3_shelf.request': outer}), '"192.0.2.7"');
+      expect(warnings, isEmpty);
+    });
+
+    test('is warned about once if it is not known', () async {
+      expect(await ip({}), '"127.0.0.1"');
+      expect(await ip({}), '"127.0.0.1"');
+      expect(warnings, [contains('enforceIp')]);
+    });
+  });
+
+  group('compressed,', () {
+    var text = 'text ' * 200;
+    for (var (name, handler) in <(String, RequestHandler)>[
+      ('a value', (req, res) => res.serialize(text)),
+      (
+        'writes',
+        (req, res) {
+          res.write(text.substring(0, 100));
+          res.write(text.substring(100));
+        },
+      ),
+      (
+        'a stream with a length',
+        (req, res) async {
+          res.contentLength = text.length;
+          await res.addStream(Stream.value(utf8.encode(text)));
+        },
+      ),
+      (
+        'writes and streams',
+        (req, res) async {
+          res.write(text.substring(0, 100));
+          await res.addStream(
+            Stream.value(utf8.encode(text.substring(100, 200))),
+          );
+          res.write(text.substring(200));
+        },
+      ),
+      (
+        'a file',
+        (req, res) => res.streamFile(
+          MemoryFileSystem().file('a.txt')..writeAsStringSync(text),
+        ),
+      ),
+    ]) {
+      test('$name can be read', () async {
+        app.get('/', (req, res) {
+          res.encoders['gzip'] = gzip.encoder;
+          return handler(req, res);
+        });
+        client.autoUncompress = false;
+        for (var encoding in ['gzip', 'br', 'gzip;q=0']) {
+          var rq = await client.get('127.0.0.1', server.port, '/');
+          rq.headers.set('accept-encoding', encoding);
+          var rs = await rq.close();
+          var isGzip = encoding == 'gzip';
+          var body = await rs.expand((data) => data).toList();
+          expect(
+            rs.headers.value('content-encoding'),
+            isGzip ? 'gzip' : isNull,
+          );
+          expect(rs.headers.value('vary'), 'Accept-Encoding');
+          if (isGzip) {
+            expect(body.length, lessThan(text.length ~/ 2));
+            expect(rs.contentLength, -1);
+            body = gzip.decode(body);
+          }
+          expect(
+            utf8.decode(body),
+            name == 'a value' ? json.encode(text) : text,
+          );
+        }
+      });
+    }
+
+    test('drops what was written of a failed handler', () async {
+      app.get('/', (req, res) {
+        res.encoders['gzip'] = gzip.encoder;
+        res.write('secret');
+        var length = res.unsentLength;
+        res.discardUnsent();
+        throw AngelHttpException.forbidden(message: '$length');
+      });
+      var rs = await open('/');
+      expect(rs.statusCode, 403);
+      expect((json.decode(await read(rs)) as Map)['message'], '6');
+    });
+  });
 
   group('a stream', () {
     test('that a handler waits for is sent', () async {
@@ -271,6 +436,26 @@ void main() {
       });
     }
 
+    for (var isEnded in [false, true]) {
+      test('of a detached response fails too'
+          '${isEnded ? ', but not once it was closed' : ''}', () async {
+        app.get('/', (req, res) async {
+          await res.detach();
+          await res.addStream(Stream.value(bytes('part')));
+          if (isEnded) await res.close();
+          throw StateError('secret');
+        });
+        if (isEnded) {
+          expect(await read(await open('/')), 'part');
+        } else {
+          await expectLater(
+            () async => await read(await open('/')),
+            throwsA(isA<HttpException>()),
+          );
+        }
+      });
+    }
+
     test('that was not sent yet is not, if its handler fails', () async {
       app.get('/', (req, res) {
         unawaited(res.addStream(Stream.value(bytes('secret'))));
@@ -282,4 +467,20 @@ void main() {
       expect(await read(rs), isNot(contains('secret')));
     });
   });
+}
+
+/// What `shelf_io` gives of a connection from [address].
+class _Info implements HttpConnectionInfo {
+  final String address;
+
+  _Info(this.address);
+
+  @override
+  InternetAddress get remoteAddress => InternetAddress(address);
+
+  @override
+  int get remotePort => 50000;
+
+  @override
+  int get localPort => 80;
 }

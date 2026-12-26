@@ -17,8 +17,12 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   final List<List<int>> _written = [];
   bool _isStreaming = false;
 
-  /// What shelf reads: the [_ctrl], until [abort] fails it.
-  late final StreamController<List<int>> _body = _bodyOf(_ctrl.stream);
+  /// What shelf reads: the [_ctrl], compressed by the [_encoder], if any, until
+  /// [abort] fails it.
+  late final StreamController<List<int>> _body = _bodyOf(
+    _encoder?.bind(_ctrl.stream) ?? _ctrl.stream,
+  );
+  Converter<List<int>, List<int>>? _encoder;
   StreamSubscription<List<int>>? _source;
 
   final Completer<shelf.Response> _handedOver = Completer();
@@ -46,6 +50,7 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   bool _isDetached = false;
   final bool _wasClosedByHandler = false;
   bool _handlersAreDone = false;
+  bool _isAnswered = false;
   bool _failed = false;
 
   ShelfResponseContext(this.angelApp) {
@@ -56,7 +61,11 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
 
   bool get wasClosedByHandler => _wasClosedByHandler;
 
-  void closeSilently() => _handlersAreDone = true;
+  /// Leaves this open, once every handler has continued, for shelf to answer,
+  /// unless one of them has answered, and only waits for the finalizers.
+  void closeSilently() {
+    if (!_isAnswered) _handlersAreDone = true;
+  }
 
   @override
   ShelfRequestContext? get correspondingRequest => _correspondingRequest;
@@ -74,13 +83,20 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   /// yet, as shelf gets its response once the handlers are done. One that it
   /// closed is complete, and is kept.
   ///
+  /// If shelf has it already, as of a handler that streamed its body, that fails
+  /// with [error], so that the client sees that it is not complete.
+  ///
   /// What the handler left running may still write to this response, which is
   /// discarded.
-  void failDetached() {
+  void failDetached([Object error = 'The handler failed']) {
     if (_ctrl.isClosed) return;
     _failed = true;
     _isOpen = false;
-    _cancelBody();
+    if (_isHandedOver) {
+      _failBody(error);
+    } else {
+      _cancelBody();
+    }
   }
 
   /// Cancels a stream being added, which would otherwise wait for a listener.
@@ -129,7 +145,15 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
       );
     }
     _startStreaming();
-    _isHandedOver = true;
+    if (!_isHandedOver) {
+      _isHandedOver = true;
+      if (selectedEncoder case (:var name, :var encoder)?) {
+        // The length, if any, is of the body before it.
+        headers.remove('content-length');
+        headers['content-encoding'] = name;
+        _encoder = encoder;
+      }
+    }
     var cookieHeader = headers.keys
         .where((key) => key.toLowerCase() == 'set-cookie')
         .firstOrNull;
@@ -184,6 +208,11 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   Future<void> abort(Object error, [StackTrace? stackTrace]) {
     if (!_isOpen || _isDetached) return Future.value();
     _isOpen = false;
+    _failBody(error, stackTrace);
+    return super.close();
+  }
+
+  void _failBody(Object error, [StackTrace? stackTrace]) {
     if (!_body.isClosed) {
       _body
         ..addError(error, stackTrace)
@@ -195,7 +224,6 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
     } else {
       _cancelBody();
     }
-    return super.close();
   }
 
   /// Whether the finalizers have to run, or to end, before shelf gets this: not
@@ -230,6 +258,7 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   @override
   Future<void> close() {
     if (_awaitsFinalizers) {
+      _isAnswered = true;
       // A handler may not wait for this: the driver, which closes it too, gets
       // a failure anyway.
       return _finalize().then((_) => _close())..ignore();
@@ -246,22 +275,6 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
     return super.close();
   }
 
-  Iterable<String>? __allowedEncodings;
-
-  Iterable<String>? get _allowedEncodings {
-    return __allowedEncodings ??= correspondingRequest!.headers
-        .value('accept-encoding')
-        ?.split(',')
-        .map((s) => s.trim())
-        .where((s) => s.isNotEmpty)
-        .map((str) {
-          // Ignore quality specifications in accept-encoding
-          // ex. gzip;q=0.8
-          if (!str.contains(';')) return str;
-          return str.split(';')[0];
-        });
-  }
-
   /// Adds [stream] to the body. The response is handed to shelf, which reads
   /// it, so its status, headers and cookies can no longer be changed once the
   /// returned future is awaited.
@@ -269,6 +282,7 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   Future addStream(Stream<List<int>> stream) {
     if (!isOpen && isBuffered) throw ResponseContext.closed();
     if (_awaitsFinalizers) {
+      _isAnswered = true;
       var discards = _discards;
       void cancel() => stream.listen(null, onError: (_) {}).cancel().ignore();
       // As in [close].
@@ -292,30 +306,8 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   Future<void> _addStream(Stream<List<int>> stream) {
     // An invalid header fails the handler, while an error can be answered.
     if (!_isHandedOver) validateHeaders();
-    var output = stream;
-
-    if (encoders.isNotEmpty && correspondingRequest != null) {
-      if (_allowedEncodings != null) {
-        for (var encodingName in _allowedEncodings!) {
-          Converter<List<int>, List<int>>? encoder;
-          var key = encodingName;
-
-          if (encoders.containsKey(encodingName)) {
-            encoder = encoders[encodingName];
-          } else if (encodingName == '*') {
-            encoder = encoders[key = encoders.keys.first];
-          }
-
-          if (encoder != null) {
-            output = encoders[key]!.bind(output);
-            break;
-          }
-        }
-      }
-    }
-
     _startStreaming();
-    var added = _ctrl.addStream(output);
+    var added = _ctrl.addStream(stream);
     // Not at once: a handler that does not wait for it may fail yet.
     if (!_isHandedOver) {
       var ctrl = _ctrl;
@@ -329,26 +321,6 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
     if (!isOpen && isBuffered) {
       throw ResponseContext.closed();
     } else if (_isOpen) {
-      if (encoders.isNotEmpty && correspondingRequest != null) {
-        if (_allowedEncodings != null) {
-          for (var encodingName in _allowedEncodings!) {
-            Converter<List<int>, List<int>>? encoder;
-            var key = encodingName;
-
-            if (encoders.containsKey(encodingName)) {
-              encoder = encoders[encodingName];
-            } else if (encodingName == '*') {
-              encoder = encoders[key = encoders.keys.first];
-            }
-
-            if (encoder != null) {
-              data = encoders[key]!.convert(data);
-              break;
-            }
-          }
-        }
-      }
-
       if (_isStreaming) {
         _ctrl.add(data);
       } else {

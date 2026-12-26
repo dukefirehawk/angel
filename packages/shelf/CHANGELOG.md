@@ -5,9 +5,12 @@
 ### Fixes in 10.1.2
 
 * **Security:** If a `callback` of `angel3_auth` 10.4.0 writes the JWT of a login, then refuses the login by throwing, the client no longer gets that text. The answer had the error, but also a JWT that worked. For this, `ShelfResponseContext` supports `discardUnsent` and `unsentLength`
-* **Cookies:** `AngelShelf` sends the cookies of a response. They were left out, so a login set no `token` cookie, and a logout did not expire it. `embedShelf` sends several cookies of a shelf response each in a header of its own, where browsers got them joined in one
+* **Security:** With `AngelShelf`, `req.ip` is the address of the client, as `shelf_io` gives it. It was `127.0.0.1` for all, so `enforceIp` of `angel3_auth`, which is on by default, accepted a stolen JWT from any address. JWTs issued until now are of `127.0.0.1`: their users must sign in again. Other shelf adapters may not tell the address: it stays `127.0.0.1` then, and a warning is logged
+* **Cookies:** `AngelShelf` sends the cookies of a response. They were left out, so a login set no `token` cookie, and a logout did not expire it. `embedShelf` sends several cookies of a shelf response each in a header of its own, as it was written, where browsers got them joined in one
 * **Streams:** With `AngelShelf`, a handler can `await` `res.addStream`, as `res.streamFile` and `embedShelf` do. It never ended, so the client got no answer. The response goes to shelf when the stream is added: as over HTTP, its status, headers and cookies cannot change after that, and if the handler then fails, the client sees the connection fail
 * **Response finalizers:** `AngelShelf` runs the `responseFinalizers` of the app, which it skipped, so that the headers they add were missing. They run once, before shelf gets the response, also for errors, but not for a detached response, or a request that no route answers. As over HTTP without a buffer, they do not see the body: `res.buffer` is `null`
+* **Compression:** With `AngelShelf`, a response that `res.encoders` compress has a `Content-Encoding` and `Vary`, no `Content-Length` of the body before it, and one compressed body, not one for each write. Clients got bytes they could not read
+* **Failed streams:** If a handler of `AngelShelf` detaches its response, streams a body, then fails, the connection of the client fails, where it waited for ever
 * **Dependencies:** Requires `angel3_framework` 10.6.0
 
 ## 10.1.1

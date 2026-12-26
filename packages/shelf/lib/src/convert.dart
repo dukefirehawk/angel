@@ -7,6 +7,7 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:stream_channel/stream_channel.dart';
 
 import 'hijack.dart';
+import 'raw_cookie.dart';
 
 /// Creates a [shelf.Request]  analogous to the input [req].
 ///
@@ -142,15 +143,8 @@ Future mergeShelfResponse(
   // Several are joined there, which browsers do not split.
   var cookies = shelfResponse.headersAll['set-cookie'];
   if (cookies != null && cookies.length > 1) {
-    try {
-      angelResponse.cookies.addAll([
-        for (var cookie in cookies) Cookie.fromSetCookieValue(cookie),
-      ]);
-      angelResponse.headers.remove('set-cookie');
-    } on Exception catch (e) {
-      // One that dart:io does not take: they stay joined.
-      angelResponse.app?.logger.warning('A cookie could not be read', e);
-    }
+    angelResponse.headers.remove('set-cookie');
+    angelResponse.cookies.addAll(cookies.map(RawCookie.new));
   }
   angelResponse.statusCode = shelfResponse.statusCode;
   angelResponse.properties['shelf_context'] = shelfResponse.context;

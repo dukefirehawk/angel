@@ -105,6 +105,8 @@ You can also use the `AngelShelf` driver as a shelf middleware - just use `angel
 
 The app's `responseFinalizers` run before shelf gets the response. They can change its status, headers and cookies, but not its body: `res.buffer` is `null`, because `useBuffer` has no effect here. They don't run for a request that no route answers.
 
+`req.ip` is the client's address if the shelf adapter gives it, as `shelf_io` does. With one that doesn't, it is `127.0.0.1` for every client, and a warning is logged: checks of the address, such as `enforceIp` of `angel3_auth`, then do nothing.
+
 ```dart
 var handler = shelf.Pipeline()
   .addMiddleware(angelShelf.middleware)

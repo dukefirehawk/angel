@@ -105,9 +105,33 @@ class ShelfRequestContext extends RequestContext {
   @override
   String get originalMethod => rawRequest.method;
 
+  /// The address of the client, as `shelf_io` gives it, or as the request has
+  /// it that [embedShelf] made this one of.
+  ///
+  /// Other shelf adapters may not tell: it is `127.0.0.1` then, of every client,
+  /// so a check of it, as `enforceIp` of `angel3_auth`, lets all pass. That is
+  /// logged, once for each app.
   @override
-  // TODO: implement remoteAddress
-  InternetAddress get remoteAddress => InternetAddress.loopbackIPv4;
+  InternetAddress get remoteAddress {
+    if (rawRequest.context['shelf.io.connection_info']
+        case HttpConnectionInfo info) {
+      return info.remoteAddress;
+    }
+    if (rawRequest.context['angel3_shelf.request'] case RequestContext outer) {
+      return outer.remoteAddress;
+    }
+    if (_isWarned[angelApp] != true) {
+      _isWarned[angelApp] = true;
+      angelApp.logger.warning(
+        'The shelf adapter does not tell the address of the client: req.ip is '
+        '127.0.0.1 for every client, so checks of it, as enforceIp of '
+        'angel3_auth, do nothing.',
+      );
+    }
+    return InternetAddress.loopbackIPv4;
+  }
+
+  static final Expando<bool> _isWarned = Expando('isWarned');
 
   @override
   // TODO: implement session

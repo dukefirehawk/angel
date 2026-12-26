@@ -162,7 +162,7 @@ class AngelShelf
   Future<void> endFailedDetachedResponse(
     ShelfResponseContext? response,
     Object error,
-  ) async => response!.failDetached();
+  ) async => response!.failDetached(error);
 
   @override
   Uri get uri => throw _unsupported();
