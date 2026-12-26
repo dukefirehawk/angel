@@ -28,14 +28,62 @@ class AngelShelf
   AngelShelf(Angel app, {FutureOr<shelf.Response> Function()? notFound})
     : notFound = notFound ?? (() => shelf.Response.notFound('Not Found')),
       super(app, process, useZone: false) {
-    // Inject a final handler that will keep responses open, if we are using the
-    // driver as a middleware.
-    app.fallback((req, res) {
-      if (res is ShelfResponseContext) {
+    // For an app that is optimized before the first request.
+    _addPassOn();
+  }
+
+  /// The requests in progress, which [drain] waits for.
+  final Set<Future<void>> _handling = {};
+
+  Future<void>? _draining;
+
+  /// The handlers that [_addPassOn] added, of any driver.
+  static final Expando<bool> _isPassOn = Expando('isPassOn');
+
+  /// Has the last route of the app keep a response open that none has answered,
+  /// for shelf to answer, if this is used as a middleware.
+  ///
+  /// Of routes added after it, another one is the last. Only that has an effect,
+  /// so that they can still answer.
+  void _addPassOn() {
+    // Routes cannot be added to an optimized app.
+    if (!identical(app.optimizedRouter, app)) return;
+    var last = app.routes.lastOrNull?.handlers.lastOrNull;
+    if (last != null && _isPassOn[last] == true) return;
+
+    late final RequestHandler passOn;
+    passOn = (RequestContext req, ResponseContext res) {
+      if (res is ShelfResponseContext &&
+          req.container!.make<MiddlewarePipeline>().handlers.last == passOn) {
         res.closeSilently();
       }
       return true;
-    });
+    };
+    _isPassOn[passOn] = true;
+    app.fallback(passOn);
+  }
+
+  @override
+  Future<Stream<shelf.Request>> generateServer(Object? address, int port) {
+    // After those that add routes, and before the app is optimized.
+    app.startupHooks.add((_) => _addPassOn());
+    return super.generateServer(address, port);
+  }
+
+  /// Waits for the requests in progress, up to [closeTimeout].
+  ///
+  /// It cannot stop the shelf server from sending more: close that first.
+  @override
+  Future<void> drain() => _draining ??= _drain();
+
+  Future<void> _drain() async {
+    var elapsed = Stopwatch()..start();
+    await super.drain();
+    var left = closeTimeout - elapsed.elapsed;
+    if (_handling.isEmpty || left.isNegative) return;
+    await Future.wait(_handling.toList())
+        .then<void>((_) {})
+        .timeout(left, onTimeout: () {});
   }
 
   @override
@@ -73,32 +121,42 @@ class AngelShelf
 
   /// Runs the handlers, and returns their response: once they are done, or
   /// already when one streams its body, as it then waits for shelf to read it.
-  /// `null` if none answered.
+  /// `null` if none answered. Fails with a [shelf.HijackException], for the
+  /// shelf adapter, if one hijacked the request.
   Future<shelf.Response?> _respond(shelf.Request request) {
+    _addPassOn();
     var response = ShelfResponseContext(app);
     var answer = Completer<shelf.Response?>();
     response.handedOver.then((handedOver) {
       if (!answer.isCompleted) answer.complete(handedOver);
     });
-    Future.sync(() => handleRawRequest(request, response)).then(
-      (result) {
-        if (answer.isCompleted) return;
-        answer.complete(
-          result is shelf.Response
-              ? result
-              : response.isOpen
-              ? null
-              : response.shelfResponse,
-        );
-      },
-      onError: (Object e, StackTrace st) {
-        if (!answer.isCompleted) {
-          answer.completeError(e, st);
-        } else {
-          app.logger.severe('Failed after the response was sent', e, st);
-        }
-      },
-    );
+    late Future<void> handling;
+    handling = Future.sync(() => handleRawRequest(request, response))
+        .then(
+          (result) {
+            if (answer.isCompleted) return;
+            if (response.isHijacked) {
+              answer.completeError(const shelf.HijackException());
+              return;
+            }
+            answer.complete(
+              result is shelf.Response
+                  ? result
+                  : response.isOpen
+                  ? null
+                  : response.shelfResponse,
+            );
+          },
+          onError: (Object e, StackTrace st) {
+            if (!answer.isCompleted) {
+              answer.completeError(e, st);
+            } else {
+              app.logger.severe('Failed after the response was sent', e, st);
+            }
+          },
+        )
+        .whenComplete(() => _handling.remove(handling));
+    _handling.add(handling);
     return answer.future;
   }
 

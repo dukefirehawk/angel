@@ -66,6 +66,16 @@ void main() async {
 
 A handler can hijack the request, as `package:shelf_web_socket` does for WebSockets. The Angel3 request then stays open until the hijacked connection closes, and its `shutdownHooks` run after that.
 
+Over HTTP/2, or in an `AngelShelf` whose shelf adapter can't hijack, there is no connection to give: the channel then reads the request's body and writes the response's body. WebSockets need HTTP/1.
+
+To mount a handler under a path, pass `handlerPath`. Its `request.url` is then the rest of the path:
+
+```dart
+app.get('/files/*', embedShelf(filesHandler, handlerPath: '/files/'));
+```
+
+The scheme of `request.requestedUri` is the one the client used. Over HTTP/1, as with `shelf_io`, an `X-Forwarded-Proto` header decides it. Clients can send that header too, so have your proxy set or remove it if your handlers rely on the scheme.
+
 ### Communicating with Angel with embedShelf
 
 You can communicate with Angel3:
@@ -98,10 +108,19 @@ Angel3 brought about the generic `Driver` class, which is implemented by `AngelH
 var angelShelf = AngelShelf(app);
 await angelShelf.startServer();
 
-await shelf_io.serve(angelShelf.handler, InternetAddress.loopbackIPv4, 8081);
+var server = await shelf_io.serve(angelShelf.handler, InternetAddress.loopbackIPv4, 8081);
 ```
 
 You can also use the `AngelShelf` driver as a shelf middleware - just use `angelShelf.middleware` instead of `angelShelf.handler`. When used as a middleware, if the Angel response context is still open after all handlers run (i.e. no routes were matched), the next shelf handler will be called.
+
+To shut down, close the shelf server, then the driver. `angelShelf.close()` waits for the requests in progress, up to `closeTimeout`, before it runs the shutdown hooks:
+
+```dart
+await server.close();
+await angelShelf.close();
+```
+
+HTTP/1.0 clients, as some reverse proxies are, can't get a streamed response through `shelf_io`, unless it has a `Content-Length`. Other responses have one.
 
 The app's `responseFinalizers` run before shelf gets the response. They can change its status, headers and cookies, but not its body: `res.buffer` is `null`, because `useBuffer` has no effect here. They don't run for a request that no route answers.
 

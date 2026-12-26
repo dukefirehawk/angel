@@ -287,7 +287,8 @@ void main() {
           expect(rs.headers.value('vary'), 'Accept-Encoding');
           if (isGzip) {
             expect(body.length, lessThan(text.length ~/ 2));
-            expect(rs.contentLength, -1);
+            // Of the compressed body, if it was not streamed.
+            expect(rs.contentLength, anyOf(-1, body.length));
             body = gzip.decode(body);
           }
           expect(

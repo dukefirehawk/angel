@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:angel3_framework/angel3_framework.dart';
 import 'package:shelf/shelf.dart' as shelf;
+import 'package:stream_channel/stream_channel.dart';
 
 import 'shelf_request.dart';
 
@@ -20,8 +21,13 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   /// What shelf reads: the [_ctrl], compressed by the [_encoder], if any, until
   /// [abort] fails it.
   late final StreamController<List<int>> _body = _bodyOf(
-    _encoder?.bind(_ctrl.stream) ?? _ctrl.stream,
+    _complete != null
+        ? Stream.value(_complete!)
+        : _encoder?.bind(_ctrl.stream) ?? _ctrl.stream,
   );
+
+  /// The whole body, if it was closed before any of it was streamed.
+  List<int>? _complete;
   Converter<List<int>, List<int>>? _encoder;
   StreamSubscription<List<int>>? _source;
 
@@ -55,6 +61,7 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   bool _handlersAreDone = false;
   bool _isAnswered = false;
   bool _failed = false;
+  bool _isHijacked = false;
 
   ShelfResponseContext(this.angelApp) {
     app = angelApp;
@@ -68,6 +75,25 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   /// unless one of them has answered, and only waits for the finalizers.
   void closeSilently() {
     if (!_isAnswered) _handlersAreDone = true;
+  }
+
+  /// Whether [hijack] has given the connection to a handler, so that shelf gets
+  /// no response.
+  bool get isHijacked => _isHijacked;
+
+  /// Has the shelf adapter give the connection of the request to [callback], as
+  /// `shelf.Request.hijack` does. Returns `false`, and does nothing, if the
+  /// adapter cannot.
+  bool hijack(void Function(StreamChannel<List<int>> channel) callback) {
+    var request = _correspondingRequest?.rawRequest;
+    if (request == null || !request.canHijack) return false;
+    _isHijacked = _isDetached = true;
+    try {
+      request.hijack(callback);
+    } on shelf.HijackException {
+      // Which `AngelShelf` throws, once the handlers are done.
+      return true;
+    }
   }
 
   @override
@@ -160,6 +186,7 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
         headers['content-encoding'] = name;
         _encoder = encoder;
       }
+      _setLength();
     }
     var cookieHeader = headers.keys
         .where((key) => key.toLowerCase() == 'set-cookie')
@@ -178,6 +205,21 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
         if (setCookies.isNotEmpty) 'set-cookie': [...setCookies],
       },
     );
+  }
+
+  /// Sends the length of a body that is complete, which spares it the chunked
+  /// encoding, that HTTP/1.0 clients cannot read.
+  void _setLength() {
+    if (_complete case var body?) {
+      if (_encoder case var encoder?) _complete = body = encoder.convert(body);
+      // Those have no body, or none of the length of this one.
+      if (statusCode < 200 || statusCode == 204 || statusCode == 304) return;
+      if (_correspondingRequest?.method == 'HEAD') return;
+      if (headers.keys.any((key) => key.toLowerCase() == 'content-length')) {
+        return;
+      }
+      headers['content-length'] = '${body.length}';
+    }
   }
 
   /// A controller of the events of [source], which others can be added to.
@@ -280,7 +322,10 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
     if (!_handlersAreDone) {
       _isOpen = false;
     }
-    if (!_ctrl.isClosed) _startStreaming();
+    if (!_isStreaming && !_ctrl.isClosed) {
+      _isStreaming = true;
+      _complete = [for (var data in _written) ...data];
+    }
     _ctrl.close();
     return super.close();
   }

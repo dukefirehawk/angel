@@ -90,7 +90,11 @@ class ShelfRequestContext extends RequestContext {
   }
 
   @override
-  String get hostname => rawRequest.headers['host']!;
+  String get hostname {
+    if (rawRequest.headers['host'] case var host?) return host;
+    var authority = rawRequest.requestedUri.authority;
+    return authority.isEmpty ? 'localhost' : authority;
+  }
 
   @override
   String get method {

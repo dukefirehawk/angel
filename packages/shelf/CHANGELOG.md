@@ -11,6 +11,13 @@
 * **Response finalizers:** `AngelShelf` runs the `responseFinalizers` of the app, which it skipped, so that the headers they add were missing. They run once, before shelf gets the response, also for errors, but not for a detached response, or a request that no route answers. As over HTTP without a buffer, they do not see the body: `res.buffer` is `null`
 * **Compression:** With `AngelShelf`, a response that `res.encoders` compress has a `Content-Encoding` and `Vary`, no `Content-Length` of the body before it, and one compressed body, not one for each write. Clients got bytes they could not read
 * **Failed streams:** If a handler of `AngelShelf` detaches its response, streams a body, then fails, the connection of the client fails, where it waited for ever
+* **Embedded handlers:** `embedShelf` answers requests that have a query string, come over HTTP/2, or ask for an absolute URL. They were a `500`, as was a shelf response of a `Stream<Uint8List>`. The `handlerPath` option works: the handler's `url` is the path after it. A query that cannot be decoded is a `400`
+* **Scheme:** The `requestedUri` that `embedShelf` gives is `https` for a request over HTTPS, where it was always `http`. As with `shelf_io`, it follows the `X-Forwarded-Proto` header over HTTP/1
+* **Hijacking:** With `embedShelf` in an `AngelShelf`, a handler can hijack the request, as for a WebSocket, if the shelf adapter supports it. The client waited for ever. Over HTTP/2, a hijack reads and writes the body. If a hijack callback fails, the connection is closed, where it stayed open
+* **Order of routes:** Routes that are added after `AngelShelf(app)` are answered. Their handlers ran, but the client got a `404`
+* **Shutdown:** `AngelShelf.close` waits for the requests in progress, up to `closeTimeout`, before the shutdown hooks run. Close the shelf server first, as the driver cannot stop it from sending more
+* **HTTP/1.0:** With `AngelShelf`, a response that is not streamed has a `Content-Length`, so that HTTP/1.0 clients get it, as some reverse proxies are. They got no answer
+* **Missing `Host`:** With `AngelShelf`, `req.hostname` is the host of the request's URL if there is no `Host` header. It failed with a `500`
 * **Dependencies:** Requires `angel3_framework` 10.6.0
 
 ## 10.1.1
