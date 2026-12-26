@@ -958,6 +958,21 @@ class AngelAuth<User> {
     if (identical(_state(req)?.session, login)) _sessionChanged(req);
   }
 
+  /// Takes the [jwt] of a refused login out of [res], which a `callback` may
+  /// have given it to: what it wrote to the buffer, which had [written] before,
+  /// and the headers and cookies that have the JWT.
+  void _takeBack(ResponseContext res, String jwt, List<int>? written) {
+    res.buffer
+      ?..clear()
+      ..add(written ?? const []);
+    var encoded = Uri.encodeComponent(jwt);
+    bool hasJwt(String value) => value.contains(jwt) || value.contains(encoded);
+    for (var name in [...res.headers.keys]) {
+      if (hasJwt(res.headers[name]!)) res.headers.remove(name);
+    }
+    res.cookies.removeWhere((cookie) => hasJwt(cookie.value));
+  }
+
   /// Gives [req] the token of [login] once its `tokenCallback` is done, or
   /// [login] the one that this registered.
   void _keepToken(RequestContext req, _Session<User> login) {
@@ -1609,6 +1624,8 @@ class AngelAuth<User> {
   /// container and the `token` cookie are as they were before: it has the user
   /// it had, if any, or the one of its JWT. A `callback` that throws once its
   /// answer is being sent, with the cookie, is too late: the login stands.
+  /// What it wrote to a buffered response before is dropped, as it may have the
+  /// JWT. [onLogin] is told once the `callback` is done.
   RequestHandler authenticate(Object type, [AngelAuthOptions<User>? opt]) {
     return (RequestContext req, ResponseContext res) async {
       var authOption = opt ?? AngelAuthOptions<User>();
@@ -1788,12 +1805,14 @@ class AngelAuth<User> {
 
           if (callback != null) {
             Object? result;
+            var written = res.buffer?.toBytes();
             try {
               result = await callback(req, res, jwt);
             } catch (_) {
               // The client gets the cookie of an answer that is on its way.
               if (res.isOpen && !res.headersSent) {
                 undo();
+                _takeBack(res, jwt, written);
               } else {
                 _accept(req, login);
               }
@@ -1943,7 +1962,9 @@ class AngelAuth<User> {
   /// The request has no [User] and no [AuthToken] after it, and its JWT does
   /// not count: checks are a 401, until a login of it, which checks the
   /// credentials it sent, or a handler registers another [User] for it. A user
-  /// of another type, which the app finds itself, as of an API key, stays.
+  /// of another type, which the app finds itself, as of an API key, stays. So
+  /// may any that a handler registered, if this is an untyped [AngelAuth],
+  /// which cannot tell them apart: use an `AngelAuth<User>`.
   ///
   /// Without a `successRedirect`, the request goes on to the handlers after
   /// it, which answer it. A `Future<User>`, or a factory of a [User], that a

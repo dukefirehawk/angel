@@ -325,6 +325,64 @@ void main() {
       expect(told, isEmpty);
     });
 
+    for (var (name, write) in <(String, AngelAuthCallback)>[
+      ('text', (req, res, jwt) => res.write('Your JWT: $jwt')),
+      ('popup page', confirmPopupAuthentication()),
+      (
+        'text, once cleared',
+        (req, res, jwt) => res
+          ..buffer!.clear()
+          ..write(jwt),
+      ),
+      ('header', (req, res, jwt) => res.headers['x-token'] = 'Bearer $jwt'),
+      (
+        'header, encoded',
+        (req, res, jwt) =>
+            res.headers['x-next'] = '/?jwt=${Uri.encodeComponent(jwt)}',
+      ),
+      ('cookie', (req, res, jwt) => res.cookies.add(Cookie('jwt', jwt))),
+    ]) {
+      test('gives no JWT to the client in its $name', () async {
+        late String issued;
+        app.post(
+          '/written',
+          auth.authenticate(
+            'local',
+            AngelAuthOptions(
+              callback: (req, res, jwt) async {
+                issued = jwt;
+                res.headers['retry-after'] = '60';
+                res.cookies.add(Cookie('theme', 'dark'));
+                await write(req, res, jwt);
+                refuse();
+              },
+            ),
+          ),
+          middleware: [
+            (req, ResponseContext res) {
+              res
+                ..useBuffer()
+                ..write(' ');
+              return true;
+            },
+          ],
+        );
+        var got = await send('POST', '/written', body: right);
+        expect(got.status, 403);
+        var sent = '${got.body}\n${got.headers}';
+        expect(sent, isNot(contains(issued)));
+        expect(sent, isNot(contains(Uri.encodeComponent(issued))));
+        // What was written before the login, and the error.
+        expect(got.body, startsWith(' {'));
+        expect((json.decode(got.body) as Map)['status_code'], 403);
+        // The rest is of the app.
+        expect(got.headers.value('retry-after'), '60');
+        expect(got.cookies.map((cookie) => cookie.name), ['theme']);
+        await pumpEventQueue();
+        expect(told, isEmpty);
+      });
+    }
+
     // The browser has the cookie, or will get it, whatever is thrown after.
     for (var isClosed in [false, true]) {
       for (var isBuffered in [false, true]) {

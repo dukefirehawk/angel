@@ -18,7 +18,14 @@ typedef AngelAuthTokenCallback<User> = FutureOr Function(
 );
 
 class AngelAuthOptions<User> {
+  /// Answers a login, given its JWT.
+  ///
+  /// If it throws before its answer is sent, the login is refused, but refuse
+  /// one in [tokenCallback], before there is a JWT to give away. `onLogin` is
+  /// told once it is done, so let it not stream for long.
   AngelAuthCallback? callback;
+
+  /// Changes the token of a login, answers it, or refuses it, by throwing.
   AngelAuthTokenCallback<User>? tokenCallback;
   String? successRedirect;
   String? failureRedirect;
