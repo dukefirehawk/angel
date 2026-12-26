@@ -926,8 +926,9 @@ void main() {
       expect(got.body, '{"id":"bob"}');
       expect((await get(expired('bob'), '')).status, 401);
       expect((await get(expired('bob'), expired('alice'))).status, 401);
-      // Of a wrong signature: refused, whatever else is sent.
-      expect((await get('nope', jwtOf('alice'))).status, 401);
+      // One of a wrong signature signs no one in either.
+      expect((await get('nope', jwtOf('alice'))).body, '{"id":"alice"}');
+      expect((await get('nope', '')).status, 401);
     });
 
     test('gives way to a JWT of the body, to be renewed', () async {

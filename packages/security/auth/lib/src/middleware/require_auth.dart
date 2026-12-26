@@ -23,11 +23,11 @@ RequestHandler forceBasicAuth<User>({String? realm}) {
     } on AngelHttpException catch (e) {
       if (e.statusCode != 401) rethrow;
       // A JWT that is not valid, as one that has expired: asked for again,
-      // not for a password. But a browser, which sends an expired cookie by
-      // itself, asks its user for a password, as without the cookie.
+      // not for a password. But a browser, which keeps sending such a cookie
+      // by itself, asks its user for a password, as without the cookie.
       var container = req.container!;
       if (!container.has<AngelAuth>() ||
-          !container.make<AngelAuth>().hasExpiredCookie(req)) {
+          !container.make<AngelAuth>().isJwtOfCookie(req)) {
         challenge(res);
         rethrow;
       }

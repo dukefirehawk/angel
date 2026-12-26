@@ -643,8 +643,9 @@ class AngelAuth<User> {
   }
 
   /// Makes [user] and [token] those of [req], in place of any it has, also
-  /// after a [logout]. They are trusted: verify a JWT first, as by
-  /// [AuthToken.validate].
+  /// after a [logout]. They are trusted: verify a JWT first, by
+  /// [AuthToken.validate], which checks its signature, [AuthToken.isExpired],
+  /// and, if [enforceIp], its [AuthToken.ipAddress].
   ///
   /// Handlers may register a [User] of their own in place of [user]. It is kept
   /// if [token] is of the same one, as a renewed JWT is, but its roles are
@@ -1243,8 +1244,9 @@ class AngelAuth<User> {
   /// [allowCookie], or of the `token` query parameter, if
   /// [allowTokenInQuery].
   ///
-  /// A cookie whose JWT has expired, which a browser keeps for the
-  /// [reviveGracePeriod], gives way to the query parameter.
+  /// A cookie whose JWT can sign no one in, as one that has expired, or is of
+  /// another key or IP address, gives way to the query parameter: a browser
+  /// keeps sending it.
   ///
   /// With an `Authorization` header of another scheme, as Basic, it is
   /// `null`, even if the request has the cookie or the query parameter.
@@ -1253,7 +1255,8 @@ class AngelAuth<User> {
     if (req.headers?.value('Authorization') != null) return _bearerJwt(req);
 
     var ofCookie = _cookieJwt(req);
-    if (ofCookie != null && !(allowTokenInQuery && _isExpired(ofCookie))) {
+    if (ofCookie != null &&
+        !(allowTokenInQuery && _isUnusable(req, ofCookie))) {
       return ofCookie;
     }
 
@@ -1284,26 +1287,24 @@ class AngelAuth<User> {
     return null;
   }
 
-  /// Whether [jwt] is one of this instance that has expired: not one that is
-  /// malformed, or of a wrong signature.
-  bool _isExpired(String jwt) {
+  /// Whether [jwt] can sign no one in to [req], whoever its user is: one that
+  /// has expired, is malformed, or is of another key or IP address.
+  bool _isUnusable(RequestContext req, String jwt) {
     try {
-      return AuthToken.validate(jwt, _hs256).isExpired();
+      var token = AuthToken.validate(jwt, _hs256);
+      return token.isExpired() || (enforceIp && req.ip != token.ipAddress);
     } on AngelHttpException {
-      return false;
-    } on FormatException {
-      return false;
+      return true;
     }
   }
 
   /// Whether the JWT of [req], as [getJwt] reads it, is that of a `token`
-  /// cookie, and has expired: a browser keeps sending it for the
-  /// [reviveGracePeriod], though it signs no one in.
+  /// cookie, which a browser keeps sending, also if it signs no one in.
   @internal
-  bool hasExpiredCookie(RequestContext req) {
+  bool isJwtOfCookie(RequestContext req) {
     if (req.headers?.value('Authorization') != null) return false;
     var ofCookie = _cookieJwt(req);
-    return ofCookie != null && _isExpired(ofCookie) && getJwt(req) == ofCookie;
+    return ofCookie != null && getJwt(req) == ofCookie;
   }
 
   /// Sets the `token` cookie to [jwt], that of [token], until it can no longer
@@ -1383,9 +1384,11 @@ class AngelAuth<User> {
     }
 
     var lifeSpan = _jwtLifeSpan;
-    if (lifeSpan > 0) {
-      cookie.maxAge ??= lifeSpan ~/ 1000;
-      cookie.expires ??= DateTime.now().add(Duration(milliseconds: lifeSpan));
+    // Both or neither, as browsers have `Max-Age` go before `Expires`.
+    if (lifeSpan > 0 && cookie.maxAge == null && cookie.expires == null) {
+      cookie
+        ..maxAge = lifeSpan ~/ 1000
+        ..expires = DateTime.now().add(Duration(milliseconds: lifeSpan));
     }
 
     cookie.domain ??= cookieDomain;
@@ -1428,7 +1431,7 @@ class AngelAuth<User> {
       } on FormatException {
         throw AngelHttpException.badRequest(message: 'Malformed body');
       }
-    } else if (hasExpiredCookie(req)) {
+    } else if (isJwtOfCookie(req) && _isUnusable(req, jwt)) {
       // Gives way to one that the client sent itself, if any: a body that
       // cannot be read has none.
       try {
@@ -1724,9 +1727,12 @@ class AngelAuth<User> {
     };
   }
 
-  /// Log a user in on-demand, of [token], which is trusted: verify one of a
-  /// request first, as by [AuthToken.validate], since [AuthToken.parse] does
-  /// not check its signature. Throws a 403 if its user does not exist.
+  /// Log a user in on-demand, of [token], whose signature is trusted: read one
+  /// that a client sent by [AuthToken.validate], since [AuthToken.parse] does
+  /// not check it. Throws a 403 if its user does not exist.
+  ///
+  /// Throws a 401 if [token] has expired, or, if [enforceIp], is of another IP
+  /// address; one that has none gets that of [req].
   ///
   /// Of a request whose user is known already, as of its JWT, the request
   /// keeps that user and token: the new one is of the cookie, and so of the
@@ -1735,6 +1741,14 @@ class AngelAuth<User> {
   /// In a `tokenCallback`, [onLogin] is told once the login of that is
   /// accepted; if it is refused, this one is undone with it.
   Future login(AuthToken token, RequestContext req, ResponseContext res) async {
+    if (token.isExpired()) {
+      _log.warning('Expired JWT');
+      throw AngelHttpException.notAuthenticated(message: 'Expired JWT.');
+    }
+    // Without one, the next request would be refused.
+    if (enforceIp) token.ipAddress ??= req.ip;
+    _checkIp(token, req);
+
     var user = await _userOf(token.userId);
     await _signIn(
       req,

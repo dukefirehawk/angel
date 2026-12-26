@@ -150,6 +150,9 @@ class AuthToken {
 
   /// Reads a JWT whose signature [hmac] makes.
   ///
+  /// Only the signature is checked: one that has expired is read too, as is
+  /// one of another IP address. See [isExpired] and [ipAddress].
+  ///
   /// Throws a 401 [AngelHttpException] if it is not a JWT of [toJson], or its
   /// signature is not that of [hmac].
   factory AuthToken.validate(String jwt, Hmac hmac) {
