@@ -24,6 +24,7 @@ void main() {
     num? jwtLifeSpan,
     num? maxRenewedLifeSpan,
     Duration reviveGracePeriod = Duration.zero,
+    bool allowTokenInQuery = false,
   }) => AngelAuth<User>(
     jwtKey: jwtKey,
     serializer: (user) => user.id,
@@ -32,19 +33,23 @@ void main() {
     jwtLifeSpan: jwtLifeSpan,
     maxRenewedLifeSpan: maxRenewedLifeSpan,
     reviveGracePeriod: reviveGracePeriod,
+    allowTokenInQuery: allowTokenInQuery,
     enforceIp: false,
   );
 
   Future<void> start({
     num? jwtLifeSpan,
     Duration reviveGracePeriod = Duration.zero,
+    bool allowTokenInQuery = false,
   }) async {
     app = Angel();
     auth = authOf(
       jwtLifeSpan: jwtLifeSpan,
       reviveGracePeriod: reviveGracePeriod,
+      allowTokenInQuery: allowTokenInQuery,
     );
     told = [];
+    auth.onLogout.listen((user) => told.add('out ${user.id}'));
     auth.onLogin.listen((user) => told.add(user.id));
     User? verify(String? username, String? password) =>
         password == 'right' ? User(username!) : null;
@@ -87,6 +92,8 @@ void main() {
       );
       rq.headers.set('accept', 'application/json');
       for (var (name, value) in headers) {
+        // Of several of a name, each on a line of its own.
+        rq.headers.noFolding(name);
         rq.headers.add(name, value);
       }
       if (body != null) {
@@ -126,24 +133,53 @@ void main() {
       headers: [('cookie', jwts.map((jwt) => 'token=$jwt').join('; '))],
     )).body;
 
-    test('the first that can sign its user in counts', () async {
-      var alice = jwtOf('alice'), bob = jwtOf('bob');
+    test('one that can sign its user in counts', () async {
+      var alice = jwtOf('alice');
       var expired = jwtOf('bob', age: const Duration(hours: 1));
       for (var other in [stale(), expired, 'nope', '']) {
         expect(await user([other, alice]), '{"id":"alice"}');
         expect(await user([alice, other]), '{"id":"alice"}');
       }
       expect(await user([stale(), expired, alice]), '{"id":"alice"}');
-      expect(await user([alice, bob]), '{"id":"alice"}');
       expect(await user([stale(), expired]), contains('401'));
     });
 
-    test('or else the first that can be revived is', () async {
+    test('the one issued last does, also for a logout', () async {
+      app.post('/logout', (req, res) => ['ok'], middleware: [auth.logout()]);
+      var old = jwtOf('alice', age: const Duration(seconds: 30));
+      var got = await send(
+        'POST',
+        '/login',
+        headers: [('cookie', 'token=$old')],
+        body: right.replaceAll('alice', 'bob'),
+      );
+      var bob = got.cookies.single.value;
+      told.clear();
+      for (var jwts in [
+        [old, bob],
+        [bob, old],
+        [old, bob, stale()],
+      ]) {
+        expect(await user(jwts), '{"id":"bob"}');
+        await send(
+          'POST',
+          '/logout',
+          headers: [('cookie', jwts.map((jwt) => 'token=$jwt').join('; '))],
+        );
+      }
+      await pumpEventQueue();
+      expect(told, ['out bob', 'out bob', 'out bob']);
+    });
+
+    test('or else the one issued last that can be revived is', () async {
       await server.close(force: true);
       await start(reviveGracePeriod: const Duration(days: 1));
       var expired = jwtOf('alice', age: const Duration(hours: 1));
+      var older = jwtOf('bob', age: const Duration(hours: 2));
       var tooOld = jwtOf('bob', age: const Duration(days: 9));
       for (var jwts in [
+        [older, expired],
+        [expired, older],
         [stale(), expired],
         [tooOld, expired],
         [expired, stale()],
@@ -158,6 +194,204 @@ void main() {
       }
     });
   });
+
+  group('an expired cookie that can be renewed', () {
+    const hour = Duration(hours: 1);
+    late String cookie;
+
+    setUp(() async {
+      await server.close(force: true);
+      await start(
+        reviveGracePeriod: const Duration(days: 7),
+        allowTokenInQuery: true,
+      );
+      cookie = jwtOf('alice', age: hour);
+    });
+
+    Future<String> renewed({String? query, String? body, String? of}) async {
+      var got = await send(
+        'POST',
+        '/auth/token${query == null ? '' : '?token=$query'}',
+        headers: [('cookie', 'token=${of ?? cookie}')],
+        body: json.encode({'token': ?body}),
+      );
+      return got.status == 200
+          ? AuthToken.parse(got.cookies.single.value).userId
+          : '${got.status}';
+    }
+
+    test('is, beside a JWT that cannot be', () async {
+      for (var other in [
+        'nope',
+        stale(),
+        jwtOf('bob', age: const Duration(days: 30)),
+      ]) {
+        expect(await renewed(body: other), 'alice');
+        expect(await renewed(query: other), 'alice');
+        expect(await renewed(query: other, body: other), 'alice');
+        expect(await renewed(query: other, body: jwtOf('bob')), 'bob');
+        // Nor can this cookie.
+        expect(await renewed(body: other, of: stale()), '401');
+        expect(await renewed(query: other, of: stale()), '401');
+      }
+    });
+
+    test('is not, beside one that can be', () async {
+      for (var other in [jwtOf('bob'), jwtOf('bob', age: hour)]) {
+        expect(await renewed(body: other), 'bob');
+        expect(await renewed(query: other), 'bob');
+      }
+    });
+  });
+
+  group('a login whose callback throws', () {
+    Future<Object?> stateOf(RequestContext req) async => [
+      auth.currentUser(req)?.id,
+      auth.currentToken(req)?.userId,
+      req.container!.has<User>(),
+    ];
+
+    /// Logs alice in with [callback], and answers what is left of it.
+    Future<
+      ({int status, String body, List<Cookie> cookies, HttpHeaders headers})
+    >
+    caught(AngelAuthCallback callback, {String? cookie}) {
+      app.post('/caught', (RequestContext req, ResponseContext res) async {
+        if (cookie != null) await req.container!.makeAsync<User>();
+        await expectLater(
+          () async => await auth.authenticate(
+            'local',
+            AngelAuthOptions(callback: callback),
+          )(req, res),
+          throwsA(isA<AngelHttpException>()),
+        );
+        return stateOf(req);
+      });
+      return send(
+        'POST',
+        '/caught',
+        headers: [if (cookie != null) ('cookie', 'token=$cookie')],
+        body: right,
+      );
+    }
+
+    Never refuse() => throw AngelHttpException.forbidden();
+
+    for (var isAsync in [false, true]) {
+      test('is refused${isAsync ? ', also later' : ''}', () async {
+        app.post(
+          '/callback',
+          auth.authenticate(
+            'local',
+            AngelAuthOptions(
+              callback: (req, res, jwt) {
+                if (!isAsync) refuse();
+                return Future.delayed(Duration.zero, refuse);
+              },
+            ),
+          ),
+        );
+        var got = await send('POST', '/callback', body: right);
+        expect(got.status, 403);
+        expect(got.cookies, isEmpty);
+        await pumpEventQueue();
+        expect(told, isEmpty);
+      });
+    }
+
+    test('leaves the request as it was', () async {
+      var got = await caught((req, res, jwt) => refuse());
+      expect(got.body, '[null,null,false]');
+      expect(got.cookies, isEmpty);
+      await pumpEventQueue();
+      expect(told, isEmpty);
+    });
+
+    test('leaves the request the user it had', () async {
+      var got = await caught((req, res, jwt) => refuse(), cookie: jwtOf('bob'));
+      expect(got.body, '["bob","bob",true]');
+      expect(got.cookies, isEmpty);
+    });
+
+    test('undoes what the callback did', () async {
+      var got = await caught((req, res, jwt) async {
+        await auth.logout()(req, res);
+        await auth.loginById('carol', req, res);
+        refuse();
+      });
+      expect(got.body, '[null,null,false]');
+      expect(got.cookies, isEmpty);
+      await pumpEventQueue();
+      expect(told, isEmpty);
+    });
+
+    // The browser has the cookie, or will get it, whatever is thrown after.
+    for (var isClosed in [false, true]) {
+      for (var isBuffered in [false, true]) {
+        if (isBuffered && !isClosed) continue;
+        test('stands once the ${isBuffered ? 'buffered ' : ''}answer was '
+            '${isClosed ? 'closed' : 'begun'}', () async {
+          late Object? state;
+          app.post('/sent', (RequestContext req, ResponseContext res) async {
+            if (isBuffered) res.useBuffer();
+            await expectLater(
+              () async => await auth.authenticate(
+                'local',
+                AngelAuthOptions(
+                  callback: (req, res, jwt) async {
+                    res.write('Hello');
+                    if (isClosed) await res.close();
+                    refuse();
+                  },
+                ),
+              )(req, res),
+              throwsA(isA<AngelHttpException>()),
+            );
+            state = await stateOf(req);
+            await res.close();
+            return false;
+          });
+          var got = await send('POST', '/sent', body: right);
+          expect((got.status, got.body), (200, 'Hello'));
+          expect(got.cookies, hasLength(1));
+          expect(state, ['alice', 'alice', true]);
+          await pumpEventQueue();
+          expect(told, ['alice']);
+        });
+      }
+    }
+  });
+
+  test(
+    'the callback of a login has its user, and is told of in turn',
+    () async {
+      late List<Object?> seen;
+      app.post(
+        '/callback',
+        auth.authenticate(
+          'local',
+          AngelAuthOptions(
+            callback: (req, res, jwt) async {
+              seen = [
+                auth.currentUser(req)?.id,
+                (await req.container!.makeAsync<User>()).id,
+                (await req.container!.makeAsync<AuthToken>()).userId,
+                res.cookies.single.value == jwt,
+              ];
+              await auth.logout()(req, res);
+              return ['done'];
+            },
+          ),
+        ),
+      );
+      var got = await send('POST', '/callback', body: right);
+      expect(got.body, '["done"]');
+      expect(got.cookies.single.value, isEmpty);
+      expect(seen, ['alice', 'alice', 'alice', true]);
+      await pumpEventQueue();
+      expect(told, ['alice', 'out alice']);
+    },
+  );
 
   group('a login whose user cannot be loaded for the answer', () {
     test('is refused', () async {
@@ -251,6 +485,93 @@ void main() {
     expect(await statusOf('GET', '/user', [bearer]), '200');
     expect(await statusOf('POST', '/login', [basic]), '200');
   });
+
+  test(
+    'an OPTIONS request of several request methods is no preflight',
+    () async {
+      app
+        ..options(
+          '/user',
+          (req, res) => 'ok',
+          middleware: [requireAuthentication<User>()],
+        )
+        ..options(
+          '/basic',
+          (req, res) => 'ok',
+          middleware: [forceBasicAuth<User>()],
+        )
+        ..options('/role', (req, res) => 'ok', middleware: [requireRole('a')]);
+      const method = ('access-control-request-method', 'GET');
+      for (var path in ['/user', '/basic', '/role']) {
+        var got = await send('OPTIONS', path, headers: [method]);
+        expect(got.status, 204, reason: path);
+        got = await send('OPTIONS', path, headers: [method, method]);
+        expect(got.status, 401, reason: path);
+      }
+      var got = await send(
+        'OPTIONS',
+        '/user',
+        headers: [
+          method,
+          method,
+          ('authorization', 'Bearer ${jwtOf('alice')}'),
+        ],
+      );
+      expect((got.status, got.body), (200, '"ok"'));
+    },
+  );
+
+  for (var allowCookie in [true, false]) {
+    for (var isKnown in [false, true]) {
+      test('a login of a payload that is no JSON '
+          '${allowCookie ? 'leaves the request as it was' : 'needs no JWT'}'
+          '${allowCookie ? '' : ', without a cookie'}'
+          '${isKnown ? ', of a user' : ''}', () async {
+        var other = Angel();
+        auth = AngelAuth<User>(
+          jwtKey: key,
+          serializer: (user) => user.id,
+          deserializer: User.new,
+          allowCookie: allowCookie,
+          enforceIp: false,
+        );
+        auth.onLogin.listen((user) => told.add(user.id));
+        await other.configure(auth.configureServer);
+        other.get('/', (RequestContext req, ResponseContext res) async {
+          if (isKnown) {
+            req.container!.registerSingleton<User>(const User('bob'));
+          }
+          Object? error;
+          try {
+            await auth.login(
+              AuthToken(userId: 'bob', payload: {'since': DateTime.now()}),
+              req,
+              res,
+            );
+          } catch (e) {
+            error = e;
+          }
+          await pumpEventQueue();
+          return [
+            error is JsonUnsupportedObjectError,
+            auth.currentUser(req)?.id,
+            auth.currentToken(req)?.userId,
+            res.cookies.length,
+            ...told,
+          ];
+        });
+        await server.close(force: true);
+        server = await AngelHttp(other, useZone: false).startServer();
+        var got = await send('GET', '/');
+        expect(
+          json.decode(got.body),
+          allowCookie
+              ? [true, isKnown ? 'bob' : null, null, 0]
+              : [false, 'bob', 'bob', 0, 'bob'],
+        );
+      });
+    }
+  }
 
   group('the body of a login', () {
     for (var (name, body, type, isChunked, status) in [

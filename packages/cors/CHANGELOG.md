@@ -1,5 +1,11 @@
 # Change Log
 
+## 10.1.1
+
+### Fixes in 10.1.1
+
+* **Repeated headers:** A request with a CORS header more than once, as no browser sends, is no longer a `500`. With several `Origin` headers, its origin is not allowed, unless every origin is; with several `Access-Control-Request-Method` headers, it is not a preflight; several `Access-Control-Request-Headers` are one list
+
 ## 10.1.0
 
 ### Changes in 10.1.0

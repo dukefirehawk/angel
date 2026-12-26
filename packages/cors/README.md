@@ -13,7 +13,7 @@ In your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  angel3_cors: ^10.1.0
+  angel3_cors: ^10.1.1
 ```
 
 ## Usage

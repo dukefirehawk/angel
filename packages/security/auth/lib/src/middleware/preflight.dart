@@ -1,10 +1,11 @@
 import 'package:angel3_framework/angel3_framework.dart';
 
 /// Whether [req] is a CORS preflight: an `OPTIONS` request, whatever a method
-/// override makes of it, with an `Access-Control-Request-Method` header.
+/// override makes of it, with one `Access-Control-Request-Method` header. One
+/// with several, as no browser sends, is checked as any other request.
 bool isPreflight(RequestContext req) =>
     req.originalMethod == 'OPTIONS' &&
-    req.headers?.value('access-control-request-method') != null;
+    req.headers?['access-control-request-method']?.length == 1;
 
 /// Answers a CORS preflight with an empty `204`, as browsers send it without
 /// credentials, and returns `false`, so that no handler after it runs. The

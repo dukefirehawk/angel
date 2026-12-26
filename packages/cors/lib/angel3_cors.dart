@@ -66,6 +66,10 @@ Future<bool> Function(RequestContext, ResponseContext) dynamicCors(
 /// [CorsOptions.successStatus], unless [CorsOptions.preflightContinue] is
 /// `true`; other requests continue. A preflight from an origin that is not
 /// allowed is answered too, without CORS headers, so the browser refuses it.
+///
+/// A request with several `Origin` headers, as no browser sends, is of no
+/// allowed origin, and one with several `Access-Control-Request-Method` headers
+/// is no preflight.
 Future<bool> Function(RequestContext, ResponseContext) cors([
   CorsOptions? options,
 ]) {
@@ -75,11 +79,12 @@ Future<bool> Function(RequestContext, ResponseContext) cors([
     // CORS is disabled.
     if (opts.origin == false) return true;
 
-    var origin = req.headers?.value('origin');
+    var origins = req.headers?['origin'];
+    var origin = origins?.length == 1 ? origins!.single : null;
     // The method sent, which a method override does not change.
     var isPreflight =
         req.originalMethod == 'OPTIONS' &&
-        req.headers?.value('access-control-request-method') != null;
+        req.headers?['access-control-request-method']?.length == 1;
 
     // access-control-allow-origin
     String? allowed;
@@ -122,9 +127,9 @@ Future<bool> Function(RequestContext, ResponseContext) cors([
         ',',
       );
     } else {
-      var requested = req.headers?.value('access-control-request-headers');
-      if (requested != null) {
-        res.headers['access-control-allow-headers'] = requested;
+      var requested = req.headers?['access-control-request-headers'];
+      if (requested != null && requested.isNotEmpty) {
+        res.headers['access-control-allow-headers'] = requested.join(', ');
       }
     }
 

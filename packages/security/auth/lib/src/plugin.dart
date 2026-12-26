@@ -69,12 +69,15 @@ class AngelAuth<User> {
 
   /// A domain to restrict emitted cookies to.
   ///
-  /// Only applies if [allowCookie] is `true`.
+  /// Only applies if [allowCookie] is `true`. If you change it, change the
+  /// `jwtKey` too: a browser keeps the cookies of the old one, which [logout]
+  /// cannot expire.
   final String? cookieDomain;
 
   /// A path to restrict emitted cookies to.
   ///
-  /// Only applies if [allowCookie] is `true`.
+  /// Only applies if [allowCookie] is `true`. If you change it, change the
+  /// `jwtKey` too, as for [cookieDomain].
   final String cookiePath;
 
   /// The `SameSite` attribute of emitted cookies; default: [SameSite.lax],
@@ -941,7 +944,7 @@ class AngelAuth<User> {
   }
 
   /// Ends [login], that [_begin] began for [req], as accepted, and tells
-  /// [onLogin] and [onLogout] of those that its `tokenCallback` made.
+  /// [onLogin] and [onLogout] of those that its callbacks made.
   void _accept(RequestContext req, _Session<User> login) {
     login
       ..isPending = false
@@ -952,6 +955,12 @@ class AngelAuth<User> {
     // Of a login around it, which may still be refused.
     _pendingLogin(req)?.undos.addAll(login.undos);
     // Of a callback that logged the user out, no more.
+    if (identical(_state(req)?.session, login)) _sessionChanged(req);
+  }
+
+  /// Gives [req] the token of [login] once its `tokenCallback` is done, or
+  /// [login] the one that this registered.
+  void _keepToken(RequestContext req, _Session<User> login) {
     if (!identical(_state(req)?.session, login)) return;
     var container = req.container!;
     var token = _tokenIn(container);
@@ -961,7 +970,6 @@ class AngelAuth<User> {
       // Of one that the callback registered.
       login.token = token;
     }
-    _sessionChanged(req);
   }
 
   /// Tells [stream] of [user], once the login of [req] that is not accepted
@@ -1272,7 +1280,8 @@ class AngelAuth<User> {
   ///
   /// A cookie whose JWT can sign no one in, as one that has expired, or is of
   /// another key or IP address, gives way to the query parameter: a browser
-  /// keeps sending it.
+  /// keeps sending it. It does not if it can still be revived, within the
+  /// [reviveGracePeriod], and the JWT of the query cannot.
   ///
   /// With an `Authorization` header of another scheme, as Basic, it is
   /// `null`, even if the request has the cookie or the query parameter. With
@@ -1290,7 +1299,11 @@ class AngelAuth<User> {
     if (allowTokenInQuery) {
       // A query that cannot be decoded is a 400, of req.queryParameters.
       var token = req.queryParameters['token'] as String?;
-      if (token != null && token.isNotEmpty) return token;
+      if (token != null &&
+          token.isNotEmpty &&
+          (ofCookie == null || _replacesCookie(req, token, ofCookie))) {
+        return token;
+      }
     }
 
     return ofCookie;
@@ -1305,8 +1318,9 @@ class AngelAuth<User> {
   }
 
   /// The JWT of the `token` cookie of [req], if any. A browser sends several if
-  /// the [cookiePath] or [cookieDomain] was changed: the first that can sign its
-  /// user in, or else that can be revived, or else the first.
+  /// the [cookiePath] or [cookieDomain] was changed: of those that can sign
+  /// their user in, or else that can be revived, the one issued last, as of the
+  /// latest login, or else the first.
   String? _cookieJwt(RequestContext req) {
     if (!allowCookie) return null;
     var jwts = [
@@ -1314,11 +1328,35 @@ class AngelAuth<User> {
         if (cookie.name == 'token' && cookie.value.isNotEmpty) cookie.value,
     ];
     if (jwts.length < 2) return jwts.firstOrNull;
-    var revivableAt = DateTime.now().subtract(reviveGracePeriod);
-    return jwts.where((jwt) => !_isUnusable(req, jwt)).firstOrNull ??
-        jwts.where((jwt) => !_isUnusable(req, jwt, revivableAt)).firstOrNull ??
+    return _latestOf(jwts.where((jwt) => !_isUnusable(req, jwt))) ??
+        _latestOf(jwts.where((jwt) => _isRevivable(req, jwt))) ??
         jwts.first;
   }
+
+  /// The one of [jwts], which are valid, that was issued last, if any: of those
+  /// of the same second, the last, as a browser sends older cookies first.
+  String? _latestOf(Iterable<String> jwts) {
+    String? latest;
+    DateTime? issuedAt;
+    for (var jwt in jwts) {
+      var at = AuthToken.validate(jwt, _hs256).issuedAt;
+      if (issuedAt == null || !at.isBefore(issuedAt)) {
+        latest = jwt;
+        issuedAt = at;
+      }
+    }
+    return latest;
+  }
+
+  /// Whether [jwt] can be exchanged for a new one by [req], if its user still
+  /// exists.
+  bool _isRevivable(RequestContext req, String jwt) =>
+      !_isUnusable(req, jwt, DateTime.now().subtract(reviveGracePeriod));
+
+  /// Whether [jwt], which a client sent beside a cookie of [ofCookie], which
+  /// signs no one in, goes before it: not if only the cookie can be revived.
+  bool _replacesCookie(RequestContext req, String jwt, String ofCookie) =>
+      _isRevivable(req, jwt) || !_isRevivable(req, ofCookie);
 
   /// Whether [jwt] can sign no one in to [req], whoever its user is: one that
   /// has expired at [now] (default: now), is malformed, or is of another key or
@@ -1470,12 +1508,16 @@ class AngelAuth<User> {
         throw AngelHttpException.badRequest(message: 'Malformed body');
       }
     } else if (isJwtOfCookie(req) && _isUnusable(req, jwt)) {
-      // Gives way to one that the client sent itself, if any: a body that
-      // cannot be read has none.
+      // Gives way to one that the client sent itself, if any, unless only the
+      // cookie can be revived: a body that cannot be read has none.
       try {
         await req.parseBody();
         var ofBody = req.bodyAsMap['token']?.toString();
-        if (ofBody != null && ofBody.isNotEmpty) jwt = ofBody;
+        if (ofBody != null &&
+            ofBody.isNotEmpty &&
+            _replacesCookie(req, ofBody, jwt)) {
+          jwt = ofBody;
+        }
       } on FormatException catch (e) {
         _log.fine('The body of a renewal could not be read', e);
       } on AngelHttpException catch (e) {
@@ -1562,10 +1604,11 @@ class AngelAuth<User> {
   /// the request is of the query, without a JSON body, as another site can send
   /// that. After a [logout], a strategy does run.
   ///
-  /// The `tokenCallback` runs with the request signed in as the user. If it
-  /// throws, the login is refused, and the request, its container and the
-  /// `token` cookie are as they were before: it has the user it had, if any,
-  /// or the one of its JWT.
+  /// The `tokenCallback` and the `callback` run with the request signed in as
+  /// the user. If one throws, the login is refused, and the request, its
+  /// container and the `token` cookie are as they were before: it has the user
+  /// it had, if any, or the one of its JWT. A `callback` that throws once its
+  /// answer is being sent, with the cookie, is too late: the login stands.
   RequestHandler authenticate(Object type, [AngelAuthOptions<User>? opt]) {
     return (RequestContext req, ResponseContext res) async {
       var authOption = opt ?? AngelAuthOptions<User>();
@@ -1694,11 +1737,16 @@ class AngelAuth<User> {
             undo();
             rethrow;
           }
-          _accept(req, login);
+          _keepToken(req, login);
           // Another, if the callback logged the user out and another in, or
           // `null`, if it left the request logged out.
           var session = _state(req)?.session;
           var isKept = identical(session, login);
+          // It may refuse the login too, which is accepted after it then.
+          var callback = answer == null && session != null
+              ? authOption.callback
+              : null;
+          if (callback == null) _accept(req, login);
           // Of a new login, once it is accepted, however it is answered; not
           // of a user who is signed in already. If the callback signed the
           // same user in again, once: not if that was told of.
@@ -1738,9 +1786,21 @@ class AngelAuth<User> {
             _setTokenCookie(res, token, jwt);
           }
 
-          // Options is not null
-          if (authOption.callback != null) {
-            return await authOption.callback!(req, res, jwt);
+          if (callback != null) {
+            Object? result;
+            try {
+              result = await callback(req, res, jwt);
+            } catch (_) {
+              // The client gets the cookie of an answer that is on its way.
+              if (res.isOpen && !res.headersSent) {
+                undo();
+              } else {
+                _accept(req, login);
+              }
+              rethrow;
+            }
+            _accept(req, login);
+            return result;
           }
 
           if (authOption.successRedirect?.isNotEmpty == true) {
@@ -1788,8 +1848,8 @@ class AngelAuth<User> {
   /// keeps that user and token: the new one is of the cookie, and so of the
   /// next request. After a [logout], it is of the request too.
   ///
-  /// In a `tokenCallback`, [onLogin] is told once the login of that is
-  /// accepted; if it is refused, this one is undone with it.
+  /// In a `tokenCallback` or `callback`, [onLogin] is told once the login of
+  /// that is accepted; if it is refused, this one is undone with it.
   Future login(AuthToken token, RequestContext req, ResponseContext res) async {
     if (token.isExpired()) {
       _log.warning('Expired JWT');
@@ -1809,12 +1869,14 @@ class AngelAuth<User> {
     _checkIp(token, req);
 
     var user = await _userOf(token.userId);
+    // Before the user is signed in, as a payload that is no JSON throws.
+    var jwt = allowCookie ? token.serialize(_hs256) : null;
     await _signIn(
       req,
       token,
       user,
       then: () {
-        if (allowCookie) _setTokenCookie(res, token, token.serialize(_hs256));
+        if (jwt != null) _setTokenCookie(res, token, jwt);
         _tell(req, _onLogin, user);
       },
     );
