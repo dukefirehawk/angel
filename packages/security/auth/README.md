@@ -76,7 +76,7 @@ Future<User> fetchAUserByIdSomehow(String id) async {
 }
 ```
 
-`configureServer` also routes `POST /auth/token`, which exchanges a JWT for a new one (see [Security defaults](#security-defaults)). Configuring the same app again with the same `AngelAuth` does nothing. Configuring it with another `AngelAuth` of the same user type throws.
+`configureServer` also routes `POST /auth/token`, which exchanges a JWT for a new one ([how](#roles-in-a-renewed-jwt)). Configuring the same app again with the same `AngelAuth` does nothing. Configuring it with another `AngelAuth` of the same user type throws.
 
 ### Trying several strategies
 
@@ -158,7 +158,7 @@ var auth = AngelAuth<User>(
 );
 ```
 
-Without either, a check throws a `StateError`, a 500: it never lets a request through. With roles from the database, as `deserializer` loads the user on each request, a change of roles applies at once. With `Authorities.fromClaims(token.payload)`, roles kept in the JWT apply until it expires. Over a WebSocket, the user is loaded once, when the socket signs in, so its roles stay as they were then until it reconnects.
+Without either, a check throws a `StateError`, a 500: it never lets a request through. With roles from the database, as `deserializer` loads the user on each request, a change of roles applies at once. With `Authorities.fromClaims(token.payload)`, roles kept in the JWT apply until it expires, and a renewed JWT has them too, so a user keeps a role you take away for as long as they renew it. Give `AngelAuth` a `renewPayload` to refresh them ([how](#roles-in-a-renewed-jwt)). Over a WebSocket, the user is loaded once, when the socket signs in, so its roles stay as they were then until it reconnects.
 
 **Routes:** `requireRole`, `requireAnyRole`, `requireAllRoles`, `requirePermission`, `requireAnyPermission`, and `requireThat` for any other check:
 
@@ -242,12 +242,29 @@ A JWT is not revoked. A copy of it stays valid until it expires.
 ## Security defaults
 
 - **JWT lifetime.** A JWT expires after a day. Set `jwtLifeSpan`, in milliseconds, for another lifetime. `-1` means it never expires, and a warning is logged if you also give a fixed `jwtKey`.
-- **The JWT key.** Without a `jwtKey`, a random one is made on each start, so JWTs don't survive a restart and differ between instances. Give a fixed key from a secret to share them.
-- **Renewing.** `POST /auth/token` exchanges a JWT that is still valid for a new one with the same payload. It keeps its lifespan if that is shorter than `jwtLifeSpan`, and otherwise gets `jwtLifeSpan`. Set `maxRenewedLifeSpan`, in milliseconds, to let longer ones, such as those of a "remember me" login, keep theirs; `-1` sets no limit. An expired JWT is renewed only within `reviveGracePeriod`, which is none by default. The `token` cookie lasts that much longer than its JWT, so that a browser can still renew it; a JWT in the query, or in the body of that request, goes before an expired cookie. The user must still exist.
-- **The cookie.** The `token` cookie is `HttpOnly`, `Secure` and `SameSite=Lax`; change `SameSite` with `cookieSameSite`. It is set when a user logs in or a JWT is renewed, not for requests that use an `Authorization: Bearer` header. `logout` expires it.
+- **The JWT key.** Without a `jwtKey`, a random one is made on each start, so JWTs don't survive a restart and differ between instances. Give a fixed key from a secret to share them: at least 32 random ASCII characters, such as from `openssl rand -hex 32`. A warning is logged for a shorter key, and an empty one throws an `ArgumentError`.
+- **Renewing.** `POST /auth/token` exchanges a JWT that is still valid for a new one with the same payload, or the one that `renewPayload` returns, [as below](#roles-in-a-renewed-jwt). It keeps its lifespan if that is shorter than `jwtLifeSpan`, and otherwise gets `jwtLifeSpan`. Set `maxRenewedLifeSpan`, in milliseconds, to let longer ones, such as those of a "remember me" login, keep theirs; `-1` sets no limit. An expired JWT is renewed only within `reviveGracePeriod`, which is none by default. The `token` cookie lasts that much longer than its JWT, so that a browser can still renew it; a JWT in the query, or in the body of that request, goes before an expired cookie. The user must still exist.
+- **The cookie.** The `token` cookie is `HttpOnly`, `Secure` and `SameSite=Lax`; change `SameSite` with `cookieSameSite`. It is set when a user logs in or a JWT is renewed, not for requests that use an `Authorization: Bearer` header. `POST /auth/token` doesn't set it for a JWT that came in a form, or in the query without a JSON body, because another site can send those; the response still has the new JWT. Nor does `authenticate` when it renews a JWT of the query. `logout` expires it.
+- **Login forms.** Another site can post a form with its own username and password to your login route, so that a visitor unknowingly uses the attacker's account. `SameSite` doesn't stop that. Put the `CsrfFilter` of [`angel3_security`](https://pub.dev/packages/angel3_security) before the login route if it accepts forms.
 - **IP address.** With `enforceIp`, which is on by default, a JWT is refused when it is used from a different IP address than the one it was issued to.
 - **The query string.** A JWT in the query (`?token=`) is ignored unless `allowTokenInQuery` is `true`, because query strings end up in logs, browser history and `Referer` headers.
 - **Claims.** JWTs have `"iss": "angel3_auth"`, and the standard `iat` and `exp` claims in seconds.
+
+### Roles in a renewed JWT
+
+If you keep roles in the JWT, set `renewPayload` to read them again whenever a JWT is renewed, by `POST /auth/token` or by `authenticate` for a user who is already signed in. It gets the user, as `deserializer` loads them, and the old token:
+
+```dart
+var auth = AngelAuth<User>(
+  serializer: (user) => user.id,
+  deserializer: users.byId,
+  authoritiesOf: (user, token) => Authorities.fromClaims(token.payload),
+  renewPayload: (user, token) => {
+    ...token.payload,
+    'roles': user.roleNames.toList(),
+  },
+);
+```
 
 ## Popup authentication
 
@@ -277,6 +294,9 @@ app.authenticateViaPopup('/auth/google').listen((jwt) {
 
 - **`OPTIONS` is checked.** `requireAuthentication` and the role and permission checks let every `OPTIONS` request through, so a handler registered with `app.all` ran without a login. Now they answer a CORS preflight with an empty 204, and any other `OPTIONS` request needs a user who is allowed. Run `cors()` before the checks, as with `app.fallback(cors())`, so that preflights get their headers. If you have an `OPTIONS` handler of your own behind a check, move it before the check.
 - **Short-lived JWTs stay short-lived.** `POST /auth/token` gave every JWT the default lifespan. A JWT with a shorter `lifeSpan`, as set in a `tokenCallback`, now keeps it. One with a longer `lifeSpan` still gets the default, unless you raise `maxRenewedLifeSpan`.
+- **An empty `jwtKey` is an error.** `AngelAuth(jwtKey: '')` throws an `ArgumentError`, where it started an app whose JWTs anyone could forge. If yours came from an environment variable that isn't set, set it, and treat the JWTs issued until then as untrusted.
+- **`authenticate` keeps the payload.** For a user who is already signed in, the new JWT has the payload of the current one, where it was empty. If your `tokenCallback` only adds roles, one taken away stays: set `renewPayload`.
+- **`POST /auth/token` sets no cookie for a form.** If your client sends the JWT in a form, or in the query, and relies on the cookie, send it as JSON instead. `authenticate` sets none either when it renews a JWT of the query, for a user who is already signed in.
 - **`logout` leaves no user.** Handlers after `logout` had the user who logged out. Now the request has none, and checks answer 401. Read the user in a handler before it, or listen to `onLogout`.
 - **A `tokenCallback` that logs out refuses the login.** The response was a 200 with a JWT that worked. Now it is a 401, or a redirect to `failureRedirect`, unless the callback returns an answer of its own.
 - **A user in the app's container is no user of a request.** A singleton or factory of your `User` type in `app.container`, such as a `Map` of settings or a guest user, was taken for the user of every request: checks passed without a JWT, and a login with a wrong password got one. It no longer is. If a factory there works out the user of each request, as from a header, or a test signs a user in so, register the user in the container of the request instead:

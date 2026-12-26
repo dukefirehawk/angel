@@ -45,6 +45,10 @@ class AngelAuth<User> {
   /// The default of `jwtLifeSpan`: one day, in milliseconds.
   static final int defaultJwtLifeSpan = const Duration(days: 1).inMilliseconds;
 
+  /// The length of a `jwtKey` below which it is warned about: the bytes of a
+  /// SHA-256, as RFC 7518 asks for.
+  static const int _minKeyLength = 32;
+
   /// If `true` (default), then JWT's will be stored and retrieved from a `token` cookie.
   final bool allowCookie;
 
@@ -100,6 +104,16 @@ class AngelAuth<User> {
   /// Raise it for JWTs that a `tokenCallback` gives a longer `lifeSpan`, as
   /// for "remember me", to keep that once renewed.
   final num? maxRenewedLifeSpan;
+
+  /// The payload of a JWT that is issued in place of `token`, of `user`, as at
+  /// [reviveTokenEndpoint], or by [authenticate] for a user who is signed in
+  /// already; default: that of `token`, unchanged.
+  ///
+  /// Set it if the payload has roles, as of [Authorities.fromClaims], or
+  /// anything else that may change: without it, a role taken away stays in
+  /// every JWT that is renewed. An error it throws refuses the renewal.
+  final FutureOr<Map<String, dynamic>> Function(User user, AuthToken token)?
+  renewPayload;
 
   /// A set of [AuthStrategy] instances used to authenticate users.
   Map<String, AuthStrategy<User>> strategies = {};
@@ -176,6 +190,10 @@ class AngelAuth<User> {
 
   /// `jwtLifeSpan` - should be in *milliseconds*; default:
   /// [defaultJwtLifeSpan], one day. `-1` makes JWTs valid for ever.
+  ///
+  /// `jwtKey` signs the JWTs: give 32 random ASCII characters or more, of a
+  /// secret. A shorter one is warned about, and an empty one, with which anyone
+  /// could make a JWT, throws an [ArgumentError]. Without one, it is random.
   AngelAuth({
     String? jwtKey,
     required this.serializer,
@@ -191,9 +209,24 @@ class AngelAuth<User> {
     this.reviveTokenEndpoint = '/auth/token',
     this.reviveGracePeriod = Duration.zero,
     this.maxRenewedLifeSpan,
+    this.renewPayload,
     this.authoritiesOf,
     this.roleHierarchy,
   }) : super() {
+    if (jwtKey != null && jwtKey.isEmpty) {
+      throw ArgumentError.value(
+        jwtKey,
+        'jwtKey',
+        'must not be empty, as anyone could make a JWT: is the environment '
+            'variable of the key set?',
+      );
+    }
+    if (jwtKey != null && jwtKey.length < _minKeyLength) {
+      _log.warning(
+        'The jwtKey has ${jwtKey.length} characters: one who guesses it can '
+        'sign in as anyone. Use $_minKeyLength random ones or more.',
+      );
+    }
     _hs256 = Hmac(sha256, (jwtKey ?? _randomString()).codeUnits);
     _jwtLifeSpan = (jwtLifeSpan ?? defaultJwtLifeSpan).toInt();
     if (_jwtLifeSpan < 0 && jwtKey != null) {
@@ -1216,11 +1249,8 @@ class AngelAuth<User> {
   /// With an `Authorization` header of another scheme, as Basic, it is
   /// `null`, even if the request has the cookie or the query parameter.
   String? getJwt(RequestContext req) {
-    final authHeader = req.headers?.value('Authorization');
-    if (authHeader != null) {
-      // Other schemes (e.g. Basic) are for the strategies.
-      return _rgxBearer.firstMatch(authHeader)?.group(1)?.trim();
-    }
+    // Other schemes (e.g. Basic) are for the strategies.
+    if (req.headers?.value('Authorization') != null) return _bearerJwt(req);
 
     var ofCookie = _cookieJwt(req);
     if (ofCookie != null && !(allowTokenInQuery && _isExpired(ofCookie))) {
@@ -1234,6 +1264,14 @@ class AngelAuth<User> {
     }
 
     return ofCookie;
+  }
+
+  /// The JWT of a `Bearer` `Authorization` header of [req], if any.
+  String? _bearerJwt(RequestContext req) {
+    var header = req.headers?.value('Authorization');
+    return header == null
+        ? null
+        : _rgxBearer.firstMatch(header)?.group(1)?.trim();
   }
 
   String? _cookieJwt(RequestContext req) {
@@ -1316,6 +1354,26 @@ class AngelAuth<User> {
     return lifeSpan < 0 ? longest : min(lifeSpan, longest);
   }
 
+  /// The payload of a JWT issued in place of [token], of [user]: a copy, as a
+  /// `tokenCallback` may change it, and then refuse.
+  Future<Map<String, dynamic>> _renewedPayload(
+    User user,
+    AuthToken token,
+  ) async {
+    var payload = _copyOf(token.payload) as Map<String, dynamic>;
+    if (renewPayload case var renew?) {
+      var old = AuthToken(
+        userId: token.userId,
+        lifeSpan: token.lifeSpan,
+        issuedAt: token.issuedAt,
+        ipAddress: token.ipAddress,
+        payload: payload,
+      );
+      payload = _copyOf(await renew(user, old)) as Map<String, dynamic>;
+    }
+    return payload;
+  }
+
   /// Applies security protections to a [cookie]. Without a `maxAge` or
   /// `expires` of its own, it lasts as long as a JWT does by default.
   Cookie protectCookie(Cookie cookie) {
@@ -1338,9 +1396,13 @@ class AngelAuth<User> {
 
   /// Exchanges a JWT that is still valid, or expired by no more than
   /// [reviveGracePeriod], for a new one, of the user it is of, who must still
-  /// exist. The new one has the payload of the old, and its lifespan, up to
+  /// exist. The new one has the payload of the old, or of [renewPayload], and
+  /// its lifespan, up to
   /// [maxRenewedLifeSpan]. A JWT that cannot be revived is a `401`, as one
   /// that cannot authenticate a request: the client must sign in again.
+  ///
+  /// The `token` cookie is set to the new one, but not if the old one came in a
+  /// form, or in the query without a JSON body, as another site can send those.
   Future<Map<String, dynamic>> _reviveJwt(
     RequestContext req,
     ResponseContext res,
@@ -1398,15 +1460,48 @@ class AngelAuth<User> {
       userId: token.userId,
       lifeSpan: _renewedLifeSpan(token),
       ipAddress: token.ipAddress,
-      payload: token.payload,
+      payload: await _renewedPayload(user, token),
     );
     var serialized = revived.serialize(_hs256);
 
     if (allowCookie) {
-      _setTokenCookie(res, revived, serialized, force: true);
+      if (_isSentByOwnSite(req, jwt)) {
+        _setTokenCookie(res, revived, serialized, force: true);
+      } else {
+        _log.fine('No cookie of a JWT that a form of another site may send');
+      }
     }
 
     return {'data': user, 'token': serialized};
+  }
+
+  /// Whether no other site can have a browser send [jwt] with [req], as with
+  /// a form, to sign a visitor in to an account of its own: not one of the body
+  /// or the query, unless its content type is one that a browser asks the app
+  /// for first, by a CORS preflight, as JSON.
+  bool _isSentByOwnSite(RequestContext req, String jwt) =>
+      // Not any header: a browser adds one of Basic to a form itself.
+      _bearerJwt(req) == jwt ||
+      _cookieJwt(req) == jwt ||
+      !const {
+        'application/x-www-form-urlencoded',
+        'multipart/form-data',
+        'text/plain',
+      }.contains(req.contentType.mimeType);
+
+  /// Whether the JWT of [req] is of [userId], and one that another site may
+  /// have had a browser send: a cookie of a JWT issued in its place would keep
+  /// a visitor signed in to the account of that site.
+  bool _mayBeOfOtherSite(RequestContext req, String userId) {
+    if (_isJwtIgnored[req] == true) return false;
+    var jwt = getJwt(req);
+    if (jwt == null || _isSentByOwnSite(req, jwt)) return false;
+    try {
+      return AuthToken.validate(jwt, _hs256).userId == userId;
+    } on AngelHttpException {
+      // It signed no one in.
+      return false;
+    }
   }
 
   /// Attempts to authenticate a user using one or more strategies.
@@ -1421,8 +1516,10 @@ class AngelAuth<User> {
   /// Of a request that has a user already, as of its JWT once that is read, or
   /// then of a `Future<User>` that a handler registered, no strategy runs:
   /// the credentials it sent are not checked, and that user gets a new JWT, of
-  /// the payload of the current one, and its lifespan, up to
-  /// [maxRenewedLifeSpan]. After a [logout], a strategy does run.
+  /// the payload of the current one, or of [renewPayload], and its lifespan, up
+  /// to [maxRenewedLifeSpan]. The `token` cookie is not set to it if the JWT of
+  /// the request is of the query, without a JSON body, as another site can send
+  /// that. After a [logout], a strategy does run.
   ///
   /// The `tokenCallback` runs with the request signed in as the user. If it
   /// throws, the login is refused, and the request, its container and the
@@ -1461,12 +1558,16 @@ class AngelAuth<User> {
           _log.warning('RequestContext.container is null');
         }
 
-        var before = _state(req);
         // A `Future<User>` goes before the JWT, as for the checks.
-        var existing = _sessionOfJwt(req) == null
-            ? _userOfRequest(req)
-            : await _findUser(req);
+        if (_sessionOfJwt(req) != null) await _findUser(req);
+        var existing = _userOfRequest(req);
+        var before = _state(req);
         var hasExisting = existing != null;
+        // The registration, as a factory makes another user each time.
+        Object? registered() => existing == null
+            ? null
+            : reqContainer!.registrationOf<User>(_typeOf(existing.$1));
+        var registration = registered();
         var result = hasExisting
             ? existing.$1
             : await strategy.authenticate(req, res, authOption);
@@ -1475,20 +1576,29 @@ class AngelAuth<User> {
           return result;
         } else if (result != null && result != false) {
           var userId = await serializer(result);
-          // Logged out meanwhile: the credentials count, as after a logout.
-          if (hasExisting &&
-              isLoggedOut(req) &&
-              !identical(_state(req), before)) {
-            i--;
-            continue;
-          }
-
           // The JWT that a user who is signed in already has.
           AuthToken? current;
+          Map<String, dynamic>? payload;
           if (hasExisting) {
-            current = _state(req)?.session?.token;
-            if (current?.userId != userId) current = _tokenIn(reqContainer!);
+            var session = _state(req)?.session;
+            current = session?.token;
+            if (current?.userId != userId) {
+              session = null;
+              current = _tokenIn(reqContainer!);
+            }
             if (current?.userId != userId) current = null;
+            if (current != null) {
+              // Of the user of the token, as for the roles, and not of an
+              // object that a handler registered.
+              payload = await _renewedPayload(session?.user ?? result, current);
+            }
+            // Another user since, or none, as of a logout, after which the
+            // credentials count.
+            if (!identical(_state(req), before) ||
+                registered() != registration) {
+              i--;
+              continue;
+            }
           }
 
           // Create JWT
@@ -1498,10 +1608,7 @@ class AngelAuth<User> {
                 ? _jwtLifeSpan
                 : _renewedLifeSpan(current),
             ipAddress: req.ip,
-            // A copy, as the callback may change it, and then refuse.
-            payload: current == null
-                ? null
-                : _copyOf(current.payload) as Map<String, dynamic>,
+            payload: payload,
           );
           var jwt = token.serialize(_hs256);
 
@@ -1512,6 +1619,8 @@ class AngelAuth<User> {
             );
           }
 
+          var isOfOtherSite =
+              allowCookie && hasExisting && _mayBeOfOtherSite(req, userId);
           var cookies = Set<Cookie>.identity()..addAll(res.cookies);
           var undo = _begin(req, res, token, result, isNew: !hasExisting);
           var login = _state(req)!.session!;
@@ -1565,6 +1674,7 @@ class AngelAuth<User> {
           // Unless the callback set one, as by a `login` of its own, and not
           // only that of a `logout`, which expires it.
           if (allowCookie &&
+              !(isOfOtherSite && session.token.userId == userId) &&
               !res.cookies.any(
                 (c) =>
                     c.name == 'token' &&

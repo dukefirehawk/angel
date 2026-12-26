@@ -910,7 +910,7 @@ Future<Angel> mapApp({
 }) async {
   var app = Angel();
   var auth = AngelAuth<Map<String, dynamic>>(
-    jwtKey: 'key',
+    jwtKey: '0123456789abcdef0123456789abcdef',
     serializer: (user) => '${user['id']}',
     deserializer: (id) => {'id': id},
     enforceIp: false,
