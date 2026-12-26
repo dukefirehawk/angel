@@ -71,6 +71,37 @@ class AngelShelf
     return handleAngelHttpException(e, st, req, res, req.rawRequest, response);
   }
 
+  /// Runs the handlers, and returns their response: once they are done, or
+  /// already when one streams its body, as it then waits for shelf to read it.
+  /// `null` if none answered.
+  Future<shelf.Response?> _respond(shelf.Request request) {
+    var response = ShelfResponseContext(app);
+    var answer = Completer<shelf.Response?>();
+    response.handedOver.then((handedOver) {
+      if (!answer.isCompleted) answer.complete(handedOver);
+    });
+    Future.sync(() => handleRawRequest(request, response)).then(
+      (result) {
+        if (answer.isCompleted) return;
+        answer.complete(
+          result is shelf.Response
+              ? result
+              : response.isOpen
+              ? null
+              : response.shelfResponse,
+        );
+      },
+      onError: (Object e, StackTrace st) {
+        if (!answer.isCompleted) {
+          answer.completeError(e, st);
+        } else {
+          app.logger.severe('Failed after the response was sent', e, st);
+        }
+      },
+    );
+    return answer.future;
+  }
+
   Future<shelf.Response> handler(shelf.Request request) async {
     shelf.Request checked;
     try {
@@ -78,16 +109,7 @@ class AngelShelf
     } on AngelHttpException catch (e, st) {
       return _rejectFraming(e, st, request);
     }
-    var response = ShelfResponseContext(app);
-    var result = await handleRawRequest(checked, response);
-    if (result is shelf.Response) {
-      return result;
-    } else if (!response.isOpen) {
-      return response.shelfResponse;
-    } else {
-      // return await handler(request);
-      return notFound!();
-    }
+    return await _respond(checked) ?? await notFound!();
   }
 
   shelf.Handler middleware(shelf.Handler handler) {
@@ -98,16 +120,8 @@ class AngelShelf
       } on AngelHttpException catch (e, st) {
         return _rejectFraming(e, st, request);
       }
-      var response = ShelfResponseContext(app);
-      var result = await handleRawRequest(checked, response);
-      if (result is shelf.Response) {
-        return result;
-      } else if (!response.isOpen) {
-        return response.shelfResponse;
-      } else {
-        // The checked request, so the inner handler can read its length.
-        return await handler(checked);
-      }
+      // The checked request, so the inner handler can read its length.
+      return await _respond(checked) ?? await handler(checked);
     };
   }
 
@@ -121,6 +135,7 @@ class AngelShelf
     ShelfResponseContext? response, {
     bool ignoreFinalizers = false,
   }) async {
+    response?.clearFailure();
     await super.handleAngelHttpException(
       e,
       st,
@@ -135,8 +150,7 @@ class AngelShelf
 
   @override
   void addCookies(ShelfResponseContext? response, Iterable<Cookie> cookies) {
-    // Don't do anything here, otherwise you get duplicate cookies.
-    // response.cookies.addAll(cookies);
+    // Nothing: `shelfResponse` has those of the response itself.
   }
 
   @override

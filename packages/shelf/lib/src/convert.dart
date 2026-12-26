@@ -139,6 +139,19 @@ Future mergeShelfResponse(
   ResponseContext angelResponse,
 ) {
   angelResponse.headers.addAll(shelfResponse.headers);
+  // Several are joined there, which browsers do not split.
+  var cookies = shelfResponse.headersAll['set-cookie'];
+  if (cookies != null && cookies.length > 1) {
+    try {
+      angelResponse.cookies.addAll([
+        for (var cookie in cookies) Cookie.fromSetCookieValue(cookie),
+      ]);
+      angelResponse.headers.remove('set-cookie');
+    } on Exception catch (e) {
+      // One that dart:io does not take: they stay joined.
+      angelResponse.app?.logger.warning('A cookie could not be read', e);
+    }
+  }
   angelResponse.statusCode = shelfResponse.statusCode;
   angelResponse.properties['shelf_context'] = shelfResponse.context;
   angelResponse.properties['shelf_response'] = shelfResponse;

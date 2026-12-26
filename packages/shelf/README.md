@@ -103,6 +103,8 @@ await shelf_io.serve(angelShelf.handler, InternetAddress.loopbackIPv4, 8081);
 
 You can also use the `AngelShelf` driver as a shelf middleware - just use `angelShelf.middleware` instead of `angelShelf.handler`. When used as a middleware, if the Angel response context is still open after all handlers run (i.e. no routes were matched), the next shelf handler will be called.
 
+The app's `responseFinalizers` run before shelf gets the response. They can change its status, headers and cookies, but not its body: `res.buffer` is `null`, because `useBuffer` has no effect here. They don't run for a request that no route answers.
+
 ```dart
 var handler = shelf.Pipeline()
   .addMiddleware(angelShelf.middleware)

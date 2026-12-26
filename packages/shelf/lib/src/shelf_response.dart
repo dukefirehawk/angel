@@ -17,6 +17,31 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   final List<List<int>> _written = [];
   bool _isStreaming = false;
 
+  /// What shelf reads: the [_ctrl], until [abort] fails it.
+  late final StreamController<List<int>> _body = _bodyOf(_ctrl.stream);
+  StreamSubscription<List<int>>? _source;
+
+  final Completer<shelf.Response> _handedOver = Completer();
+
+  /// The response of a handler that streams its body, which shelf has to read
+  /// before the handler is done, as that waits for it. It never completes for
+  /// one that does not.
+  Future<shelf.Response> get handedOver => _handedOver.future;
+
+  /// Whether shelf has the response: its status, headers and cookies cannot
+  /// change after that.
+  bool _isHandedOver = false;
+
+  /// The [Angel.responseFinalizers], while they run.
+  Future<void>? _finalizing;
+
+  /// What they failed with, until it is answered: see [clearFailure].
+  (Object, StackTrace)? _failure;
+
+  /// How often [discardUnsent] was called, for a stream that waits for the
+  /// finalizers.
+  int _discards = 0;
+
   bool _isOpen = true;
   bool _isDetached = false;
   final bool _wasClosedByHandler = false;
@@ -70,15 +95,17 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
   }
 
   @override
-  int get unsentLength =>
-      _written.fold(0, (length, data) => length + data.length);
+  int get unsentLength => _isHandedOver
+      ? 0
+      : _written.fold(0, (length, data) => length + data.length);
 
   /// Drops what was written, but for the first [keep] bytes, and any stream
   /// that was added: shelf gets the body once the handlers are done.
   @override
   void discardUnsent({int keep = 0}) {
     RangeError.checkNotNegative(keep, 'keep');
-    if (!isOpen || _ctrl.isClosed) return;
+    if (!isOpen || _isHandedOver || _ctrl.isClosed) return;
+    _discards++;
     if (_isStreaming) {
       _cancelBody();
       _ctrl = StreamController();
@@ -102,11 +129,115 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
       );
     }
     _startStreaming();
-    return shelf.Response(statusCode, body: _ctrl.stream, headers: headers);
+    _isHandedOver = true;
+    var cookieHeader = headers.keys
+        .where((key) => key.toLowerCase() == 'set-cookie')
+        .firstOrNull;
+    // Each of its own header, and once, if the app set the header itself.
+    var setCookies = {
+      ?headers[cookieHeader],
+      for (var cookie in cookies) cookie.toString(),
+    };
+    return shelf.Response(
+      statusCode,
+      body: _body.stream,
+      headers: {
+        for (var MapEntry(:key, :value) in headers.entries)
+          if (key != cookieHeader) key: value,
+        if (setCookies.isNotEmpty) 'set-cookie': [...setCookies],
+      },
+    );
+  }
+
+  /// A controller of the events of [source], which others can be added to.
+  StreamController<List<int>> _bodyOf(Stream<List<int>> source) {
+    var body = StreamController<List<int>>(sync: true);
+    body
+      ..onListen = () {
+        // Failed before shelf read it.
+        if (body.isClosed) return;
+        _source = source.listen(
+          body.add,
+          onError: body.addError,
+          onDone: body.close,
+        );
+      }
+      ..onPause = (() => _source?.pause())
+      ..onResume = (() => _source?.resume())
+      ..onCancel = (() => _source?.cancel());
+    return body;
+  }
+
+  /// Hands the response to shelf, unless its handler has failed, or dropped
+  /// what it wrote, or shelf has it already.
+  void _handOver(StreamController<List<int>> of) {
+    if (_isHandedOver || _failed || !identical(of, _ctrl)) return;
+    _handedOver.complete(shelfResponse);
   }
 
   @override
+  bool get headersSent => _isHandedOver;
+
+  /// Fails the body that shelf reads, so that the client sees that it is not
+  /// complete.
+  @override
+  Future<void> abort(Object error, [StackTrace? stackTrace]) {
+    if (!_isOpen || _isDetached) return Future.value();
+    _isOpen = false;
+    if (!_body.isClosed) {
+      _body
+        ..addError(error, stackTrace)
+        ..close();
+    }
+    // Ends the stream being added, if any.
+    if (_source case var source?) {
+      source.cancel().ignore();
+    } else {
+      _cancelBody();
+    }
+    return super.close();
+  }
+
+  /// Whether the finalizers have to run, or to end, before shelf gets this: not
+  /// if it is not Angel that answers, or a handler detached it.
+  bool get _awaitsFinalizers =>
+      isOpen &&
+      !_isHandedOver &&
+      !_handlersAreDone &&
+      (_finalizing != null || _failure != null || hasPendingFinalizers);
+
+  /// Runs the finalizers, once. If they fail, so does this, until the failure is
+  /// answered, and what was written is dropped, as over HTTP.
+  Future<void> _finalize() {
+    if (_failure case (var error, var stackTrace)?) {
+      return Future.error(error, stackTrace);
+    }
+    return _finalizing ??= runFinalizers().then(
+      (_) => _finalizing = null,
+      onError: (Object error, StackTrace stackTrace) {
+        _finalizing = null;
+        _failure = (error, stackTrace);
+        discardUnsent();
+        Error.throwWithStackTrace(error, stackTrace);
+      },
+    );
+  }
+
+  /// Lets this be closed after a failure of the finalizers, with the error page
+  /// that answers it.
+  void clearFailure() => _failure = null;
+
+  @override
   Future<void> close() {
+    if (_awaitsFinalizers) {
+      // A handler may not wait for this: the driver, which closes it too, gets
+      // a failure anyway.
+      return _finalize().then((_) => _close())..ignore();
+    }
+    return _close();
+  }
+
+  Future<void> _close() {
     if (!_handlersAreDone) {
       _isOpen = false;
     }
@@ -131,9 +262,36 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
         });
   }
 
+  /// Adds [stream] to the body. The response is handed to shelf, which reads
+  /// it, so its status, headers and cookies can no longer be changed once the
+  /// returned future is awaited.
   @override
   Future addStream(Stream<List<int>> stream) {
     if (!isOpen && isBuffered) throw ResponseContext.closed();
+    if (_awaitsFinalizers) {
+      var discards = _discards;
+      void cancel() => stream.listen(null, onError: (_) {}).cancel().ignore();
+      // As in [close].
+      return _finalize().then(
+        (_) {
+          // Its handler has failed, or dropped it.
+          if (_isOpen && !_failed && discards == _discards) {
+            return _addStream(stream);
+          }
+          cancel();
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          cancel();
+          Error.throwWithStackTrace(error, stackTrace);
+        },
+      )..ignore();
+    }
+    return _addStream(stream);
+  }
+
+  Future<void> _addStream(Stream<List<int>> stream) {
+    // An invalid header fails the handler, while an error can be answered.
+    if (!_isHandedOver) validateHeaders();
     var output = stream;
 
     if (encoders.isNotEmpty && correspondingRequest != null) {
@@ -157,7 +315,13 @@ class ShelfResponseContext extends ResponseContext<ShelfResponseContext> {
     }
 
     _startStreaming();
-    return _ctrl.addStream(output);
+    var added = _ctrl.addStream(output);
+    // Not at once: a handler that does not wait for it may fail yet.
+    if (!_isHandedOver) {
+      var ctrl = _ctrl;
+      Timer.run(() => _handOver(ctrl));
+    }
+    return added;
   }
 
   @override

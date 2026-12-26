@@ -83,7 +83,6 @@ void main() {
       var length = res.unsentLength;
       // Waits for shelf to send it.
       unawaited(res.addStream(source.stream));
-      await pumpEventQueue();
       res
         ..discardUnsent(keep: length)
         ..write('text');

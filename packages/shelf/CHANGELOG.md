@@ -5,6 +5,9 @@
 ### Fixes in 10.1.2
 
 * **Security:** If a `callback` of `angel3_auth` 10.4.0 writes the JWT of a login, then refuses the login by throwing, the client no longer gets that text. The answer had the error, but also a JWT that worked. For this, `ShelfResponseContext` supports `discardUnsent` and `unsentLength`
+* **Cookies:** `AngelShelf` sends the cookies of a response. They were left out, so a login set no `token` cookie, and a logout did not expire it. `embedShelf` sends several cookies of a shelf response each in a header of its own, where browsers got them joined in one
+* **Streams:** With `AngelShelf`, a handler can `await` `res.addStream`, as `res.streamFile` and `embedShelf` do. It never ended, so the client got no answer. The response goes to shelf when the stream is added: as over HTTP, its status, headers and cookies cannot change after that, and if the handler then fails, the client sees the connection fail
+* **Response finalizers:** `AngelShelf` runs the `responseFinalizers` of the app, which it skipped, so that the headers they add were missing. They run once, before shelf gets the response, also for errors, but not for a detached response, or a request that no route answers. As over HTTP without a buffer, they do not see the body: `res.buffer` is `null`
 * **Dependencies:** Requires `angel3_framework` 10.6.0
 
 ## 10.1.1
